@@ -11,16 +11,24 @@
  * -------------------------------------------------------------------------
  */
 #include "postgres.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/reloptions.h"
+#include "access/table.h"
+#include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/heap.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "commands/dbcommands.h"
 #include "executor/spi.h"
 #include "funcapi.h"
@@ -31,6 +39,7 @@
 #include "storage/latch.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "storage/fd.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/lsyscache.h"
@@ -40,12 +49,14 @@
 #include "activetable.h"
 #include "diskquota.h"
 
+
 /* cluster level max size of black list */
 #define MAX_DISK_QUOTA_BLACK_ENTRIES (1024 * 1024)
 /* cluster level init size of black list */
 #define INIT_DISK_QUOTA_BLACK_ENTRIES 8192
 /* per database level max size of black list */
 #define MAX_LOCAL_DISK_QUOTA_BLACK_ENTRIES 8192
+#define MIN_QUOTA_RESERVE_DIR "diskquota_min_reserve"
 
 typedef struct TableSizeEntry TableSizeEntry;
 typedef struct NamespaceSizeEntry NamespaceSizeEntry;
@@ -84,6 +95,7 @@ struct QuotaLimitEntry
 {
 	Oid			targetoid;
 	int64		limitsize;
+	int64		minlimitsize;
 };
 
 /* global blacklist for which exceed their quota limit */
@@ -126,6 +138,9 @@ static void update_role_map(Oid owneroid, int64 updatesize);
 static void remove_namespace_map(Oid namespaceoid);
 static void remove_role_map(Oid owneroid);
 static bool load_quotas(void);
+static char *get_min_quota_reserve_dir(void);
+static void adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes);
+static void truncate_all_min_quota_files(void);
 
 static Size DiskQuotaShmemSize(void);
 static void disk_quota_shmem_startup(void);
@@ -316,6 +331,7 @@ refresh_disk_quota_usage(bool force)
 	calculate_table_disk_usage(force);
 	calculate_schema_disk_usage();
 	calculate_role_disk_usage();
+	reconcile_min_quota_reserve_files();
 	/* copy local black map back to shared black map */
 	flush_local_black_map();
 }
@@ -424,6 +440,17 @@ static void check_disk_quota_by_oid(Oid targetOid, int64 current_usage, QuotaTyp
 					&keyitem,
 					HASH_ENTER, &found);
 		localblackentry->isexceeded = true;
+	}
+	else
+	{
+		memset(&keyitem, 0, sizeof(BlackMapEntry));
+		keyitem.targetoid = targetOid;
+		keyitem.databaseoid = MyDatabaseId;
+		keyitem.targettype = (uint32)type;
+		localblackentry = (LocalBlackMapEntry*) hash_search(local_disk_quota_black_map,
+					&keyitem,
+					HASH_ENTER, &found);
+		localblackentry->isexceeded = false;
 	}
 
 }
@@ -775,15 +802,16 @@ load_quotas(void)
 				HASH_REMOVE, NULL);
 	}
 
-	ret = SPI_execute("select targetoid, quotatype, quotalimitMB from diskquota.quota_config", true, 0);
+	ret = SPI_execute("select targetoid, quotatype, quotalimitMB, minlimitMB from diskquota.quota_config", true, 0);
 	if (ret != SPI_OK_SELECT)
 		elog(FATAL, "SPI_execute failed: error code %d", ret);
 
 	tupdesc = SPI_tuptable->tupdesc;
-	if (tupdesc->natts != 3 ||
+	if (tupdesc->natts != 4 ||
 		TupleDescAttr(tupdesc, 0)->atttypid != OIDOID ||
 		TupleDescAttr(tupdesc, 1)->atttypid != INT4OID ||
-		TupleDescAttr(tupdesc, 2)->atttypid != INT8OID)
+		TupleDescAttr(tupdesc, 2)->atttypid != INT8OID ||
+		TupleDescAttr(tupdesc, 3)->atttypid != INT8OID)
 	{
 		elog(LOG, "configuration table \"quota_config\" is corruptted in database \"%s\"," 
 				" please recreate diskquota extension",
@@ -797,6 +825,7 @@ load_quotas(void)
 		Datum		dat;
 		Oid			targetOid;
 		int64		quota_limit_mb;
+		int64		min_limit_mb = -1;
 		QuotaType	quotatype;
 		bool		isnull;
 
@@ -814,6 +843,9 @@ load_quotas(void)
 		if (isnull)
 			continue;
 		quota_limit_mb = DatumGetInt64(dat);
+		dat = SPI_getbinval(tup, tupdesc, 4, &isnull);
+		if (!isnull)
+			min_limit_mb = DatumGetInt64(dat);
 
 		if (quotatype == NAMESPACE_QUOTA)
 		{
@@ -821,6 +853,7 @@ load_quotas(void)
 												&targetOid,
 												HASH_ENTER, &found);
 			quota_entry->limitsize = quota_limit_mb;
+			quota_entry->minlimitsize = min_limit_mb;
 		}
 		else if (quotatype == ROLE_QUOTA)
 		{
@@ -828,6 +861,7 @@ load_quotas(void)
 												&targetOid,
 												HASH_ENTER, &found);
 			quota_entry->limitsize = quota_limit_mb;
+			quota_entry->minlimitsize = min_limit_mb;
 		}
 	}
 	return true;
@@ -924,4 +958,151 @@ diskquota_invalidate_db(Oid dbid)
 		}
 	}
 	LWLockRelease(diskquota_locks.black_map_lock);
+}
+
+static char *
+get_min_quota_reserve_dir(void)
+{
+	return psprintf("%s/%s", DataDir, MIN_QUOTA_RESERVE_DIR);
+}
+
+static void
+adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes)
+{
+	char	   *dir = get_min_quota_reserve_dir();
+	char		path[MAXPGPATH];
+	int			fd;
+
+	if (mkdir(dir, S_IRWXU) != 0 && errno != EEXIST)
+	{
+		elog(WARNING, "cannot create reserve dir \"%s\": %m", dir);
+		pfree(dir);
+		return;
+	}
+
+	snprintf(path, sizeof(path), "%s/%s_%u_%u.reserve",
+			 dir,
+			 type == NAMESPACE_QUOTA ? "nsp" : "rol",
+			 MyDatabaseId,
+			 targetoid);
+
+	fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
+	if (fd < 0)
+	{
+		elog(WARNING, "cannot open reserve file \"%s\": %m", path);
+		pfree(dir);
+		return;
+	}
+
+	if (target_bytes <= 0)
+	{
+		if (ftruncate(fd, 0) != 0)
+			elog(WARNING, "cannot truncate reserve file \"%s\": %m", path);
+	}
+	else
+	{
+		int err = posix_fallocate(fd, 0, target_bytes);
+		if (err != 0)
+		{
+			errno = err;
+			elog(WARNING, "cannot preallocate reserve file \"%s\": %m", path);
+		}
+		if (ftruncate(fd, target_bytes) != 0)
+			elog(WARNING, "cannot resize reserve file \"%s\": %m", path);
+	}
+
+	CloseTransientFile(fd);
+	pfree(dir);
+}
+
+void
+reconcile_min_quota_reserve_files(void)
+{
+	HASH_SEQ_STATUS iter;
+	QuotaLimitEntry *quota_entry;
+
+	hash_seq_init(&iter, namespace_quota_limit_map);
+	while ((quota_entry = hash_seq_search(&iter)) != NULL)
+	{
+		NamespaceSizeEntry *nsentry;
+		bool found;
+		int64 used_mb = 0;
+		int64 reserve_mb;
+
+		if (quota_entry->minlimitsize <= 0)
+			continue;
+
+		nsentry = (NamespaceSizeEntry *) hash_search(namespace_size_map,
+												 &quota_entry->targetoid,
+												 HASH_FIND,
+												 &found);
+		if (found)
+			used_mb = nsentry->totalsize / (1024 * 1024);
+		reserve_mb = quota_entry->minlimitsize - used_mb;
+		if (reserve_mb < 0)
+			reserve_mb = 0;
+		adjust_min_quota_reserve_file(NAMESPACE_QUOTA, quota_entry->targetoid, reserve_mb * 1024 * 1024);
+	}
+
+	hash_seq_init(&iter, role_quota_limit_map);
+	while ((quota_entry = hash_seq_search(&iter)) != NULL)
+	{
+		RoleSizeEntry *rolentry;
+		bool found;
+		int64 used_mb = 0;
+		int64 reserve_mb;
+
+		if (quota_entry->minlimitsize <= 0)
+			continue;
+
+		rolentry = (RoleSizeEntry *) hash_search(role_size_map,
+											 &quota_entry->targetoid,
+											 HASH_FIND,
+											 &found);
+		if (found)
+			used_mb = rolentry->totalsize / (1024 * 1024);
+		reserve_mb = quota_entry->minlimitsize - used_mb;
+		if (reserve_mb < 0)
+			reserve_mb = 0;
+		adjust_min_quota_reserve_file(ROLE_QUOTA, quota_entry->targetoid, reserve_mb * 1024 * 1024);
+	}
+}
+
+static void
+truncate_all_min_quota_files(void)
+{
+	char *dir = get_min_quota_reserve_dir();
+	DIR *d = AllocateDir(dir);
+	struct dirent *de;
+
+	if (d == NULL)
+	{
+		pfree(dir);
+		return;
+	}
+
+	while ((de = ReadDir(d, dir)) != NULL)
+	{
+		char path[MAXPGPATH];
+		int fd;
+
+		if (de->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+		fd = OpenTransientFile(path, O_RDWR | PG_BINARY);
+		if (fd >= 0)
+		{
+			(void) ftruncate(fd, 0);
+			CloseTransientFile(fd);
+		}
+	}
+
+	FreeDir(d);
+	pfree(dir);
+}
+
+void
+clear_min_quota_reserve_files(void)
+{
+	truncate_all_min_quota_files();
 }

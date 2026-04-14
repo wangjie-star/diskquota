@@ -72,6 +72,8 @@ extern void diskquota_invalidate_db(Oid dbid);
 extern void init_disk_quota_shmem(void);
 extern void init_disk_quota_model(void);
 extern void refresh_disk_quota_model(bool force);
+extern void reconcile_min_quota_reserve_files(void);
+extern void clear_min_quota_reserve_files(void);
 extern bool quota_check_common(Oid reloid);
 
 /* quotaspi interface */

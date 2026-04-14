@@ -25,13 +25,17 @@
 #include "catalog/pg_type.h"
 #include "commands/dbcommands.h"
 #include "commands/extension.h"
+#include "common/hashfn.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
+#include "storage/latch.h"
+#include "storage/proc.h"
 #include "tcop/utility.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/formatting.h"
@@ -47,6 +51,8 @@ PG_MODULE_MAGIC;
 /* disk quota helper function */
 PG_FUNCTION_INFO_V1(set_schema_quota);
 PG_FUNCTION_INFO_V1(set_role_quota);
+PG_FUNCTION_INFO_V1(set_schema_min_quota);
+PG_FUNCTION_INFO_V1(set_role_min_quota);
 PG_FUNCTION_INFO_V1(diskquota_start_worker);
 
 /* timeout count to wait response from launcher process, in 1/10 sec */
@@ -91,6 +97,7 @@ static void disk_quota_sigterm(SIGNAL_ARGS);
 static void disk_quota_sighup(SIGNAL_ARGS);
 static int64 get_size_in_mb(char *str);
 static void set_quota_internal(Oid targetoid, int64 quota_limit_mb, QuotaType type);
+static void set_min_quota_internal(Oid targetoid, int64 min_limit_mb, QuotaType type);
 static int start_worker_by_dboid(Oid dbid);
 static void create_monitor_db_table();
 static inline void exec_simple_utility(const char *sql);
@@ -289,6 +296,7 @@ disk_quota_worker_main(Datum main_arg)
 		}
 	}
 
+	clear_min_quota_reserve_files();
 	diskquota_invalidate_db(MyDatabaseId);
 	proc_exit(0);
 }
@@ -705,6 +713,60 @@ set_schema_quota(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+Datum
+set_role_min_quota(PG_FUNCTION_ARGS)
+{
+	Oid roleoid;
+	char *rolname;
+	char *sizestr;
+	int64 min_limit_mb;
+
+	if (!superuser())
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to set disk quota min limit")));
+	}
+
+	rolname = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	rolname = str_tolower(rolname, strlen(rolname), DEFAULT_COLLATION_OID);
+	roleoid = get_role_oid(rolname, false);
+
+	sizestr = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	sizestr = str_tolower(sizestr, strlen(sizestr), DEFAULT_COLLATION_OID);
+	min_limit_mb = get_size_in_mb(sizestr);
+
+	set_min_quota_internal(roleoid, min_limit_mb, ROLE_QUOTA);
+	PG_RETURN_VOID();
+}
+
+Datum
+set_schema_min_quota(PG_FUNCTION_ARGS)
+{
+	Oid namespaceoid;
+	char *nspname;
+	char *sizestr;
+	int64 min_limit_mb;
+
+	if (!superuser())
+	{
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to set disk quota min limit")));
+	}
+
+	nspname = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	nspname = str_tolower(nspname, strlen(nspname), DEFAULT_COLLATION_OID);
+	namespaceoid = get_namespace_oid(nspname, false);
+
+	sizestr = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	sizestr = str_tolower(sizestr, strlen(sizestr),  DEFAULT_COLLATION_OID);
+	min_limit_mb = get_size_in_mb(sizestr);
+
+	set_min_quota_internal(namespaceoid, min_limit_mb, NAMESPACE_QUOTA);
+	PG_RETURN_VOID();
+}
+
 /*
  * Write the quota limit info into quota_config table under
  * 'diskquota' schema of the current database.
@@ -713,6 +775,7 @@ static void
 set_quota_internal(Oid targetoid, int64 quota_limit_mb, QuotaType type)
 {
 	int ret;
+	int64 current_min_limit_mb = -1;
 	StringInfoData buf;
 	
 	initStringInfo(&buf);
@@ -726,6 +789,23 @@ set_quota_internal(Oid targetoid, int64 quota_limit_mb, QuotaType type)
 	ret = SPI_execute(buf.data, false, 0);
 	if (ret != SPI_OK_SELECT)
 		elog(ERROR, "cannot select quota setting table: error code %d", ret);
+
+	if (SPI_processed > 0)
+	{
+		bool isnull;
+		Datum dat;
+		HeapTuple tup = SPI_tuptable->vals[0];
+		TupleDesc tupdesc = SPI_tuptable->tupdesc;
+		if (tupdesc->natts >= 4)
+		{
+			dat = SPI_getbinval(tup, tupdesc, 4, &isnull);
+			if (!isnull)
+				current_min_limit_mb = DatumGetInt64(dat);
+		}
+	}
+
+	if (quota_limit_mb > 0 && current_min_limit_mb > 0 && quota_limit_mb < current_min_limit_mb)
+		elog(ERROR, "quota limit (%ld MB) must be >= min quota (%ld MB)", quota_limit_mb, current_min_limit_mb);
 
 	/* if the schema or role's quota has been set before*/
 	if (SPI_processed == 0 && quota_limit_mb > 0)
@@ -768,6 +848,69 @@ set_quota_internal(Oid targetoid, int64 quota_limit_mb, QuotaType type)
 	 */
 	SPI_finish();
 	return;
+}
+
+static void
+set_min_quota_internal(Oid targetoid, int64 min_limit_mb, QuotaType type)
+{
+	int ret;
+	int64 current_quota_limit_mb = -1;
+	StringInfoData buf;
+
+	initStringInfo(&buf);
+	appendStringInfo(&buf,
+					"select * from diskquota.quota_config where targetoid = %u"
+					" and quotatype =%d",
+					targetoid, type);
+
+	SPI_connect();
+	ret = SPI_execute(buf.data, false, 0);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "cannot select quota setting table: error code %d", ret);
+
+	if (SPI_processed > 0)
+	{
+		bool isnull;
+		Datum dat;
+		HeapTuple tup = SPI_tuptable->vals[0];
+		TupleDesc tupdesc = SPI_tuptable->tupdesc;
+		if (tupdesc->natts >= 3)
+		{
+			dat = SPI_getbinval(tup, tupdesc, 3, &isnull);
+			if (!isnull)
+				current_quota_limit_mb = DatumGetInt64(dat);
+		}
+	}
+
+	if (min_limit_mb > 0 && current_quota_limit_mb > 0 && min_limit_mb > current_quota_limit_mb)
+		elog(ERROR, "min quota (%ld MB) must be <= quota limit (%ld MB)", min_limit_mb, current_quota_limit_mb);
+
+	if (SPI_processed == 0 && min_limit_mb > 0)
+	{
+		resetStringInfo(&buf);
+		initStringInfo(&buf);
+		appendStringInfo(&buf,
+					"insert into diskquota.quota_config(targetoid, quotatype, quotalimitMB, minlimitMB)"
+					" values(%u,%d,%d,%ld);",
+					targetoid, type, -1, min_limit_mb);
+		ret = SPI_execute(buf.data, false, 0);
+		if (ret != SPI_OK_INSERT)
+			elog(ERROR, "cannot insert min quota setting table, error code %d", ret);
+	}
+	else if (SPI_processed > 0)
+	{
+		resetStringInfo(&buf);
+		initStringInfo(&buf);
+		appendStringInfo(&buf,
+					"update diskquota.quota_config set minlimitMB = %ld where targetoid=%u"
+					" and quotatype=%d;",
+					min_limit_mb > 0 ? min_limit_mb : -1, targetoid, type);
+		ret = SPI_execute(buf.data, false, 0);
+		if (ret != SPI_OK_UPDATE)
+			elog(ERROR, "cannot update min quota setting table, error code %d", ret);
+	}
+
+	SPI_finish();
 }
 
 /*
