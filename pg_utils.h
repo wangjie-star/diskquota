@@ -14,7 +14,7 @@
 
 #include "storage/relfilenode.h"
 
-extern int64 diskquota_get_table_size_by_oid(Oid oid);
+extern bool diskquota_get_table_size_by_oid(Oid oid, int64 *size);
 extern int64 diskquota_get_table_size_by_relfilenode(RelFileNode *rfh);
 
 #endif //DISKQUOTA_PG_UTILS_H

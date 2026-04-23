@@ -14,13 +14,14 @@
 
 #include "miscadmin.h"
 #include "fmgr.h"
+#include "storage/lmgr.h"
 #include "utils/fmgrprotos.h"
 
 #include "pg_utils.h"
 
 #include <sys/stat.h>
 
-int64 diskquota_get_table_size_by_oid(Oid oid);
+bool diskquota_get_table_size_by_oid(Oid oid, int64 *size);
 int64 diskquota_get_table_size_by_relfilenode(RelFileNode *rfh);
 /*
  * calculate size of (one fork of) a table in transaction
@@ -75,22 +76,26 @@ diskquota_get_table_size_by_relfilenode(RelFileNode *rfn)
 /*
  * Function to calculate the total relation size
  */
-int64
-diskquota_get_table_size_by_oid(Oid oid)
+bool
+diskquota_get_table_size_by_oid(Oid oid, int64 *size)
 {
-    FunctionCallInfoData fcinfo;
     Datum       result;
 
-    InitFunctionCallInfoData(fcinfo, NULL, 1, InvalidOid, NULL, NULL);
+    if (!ConditionalLockRelationOid(oid, AccessShareLock))
+        return false;
 
-    fcinfo.arg[0] = ObjectIdGetDatum(oid);
-    fcinfo.argnull[0] = false;
+    PG_TRY();
+    {
+        result = DirectFunctionCall1(pg_total_relation_size, ObjectIdGetDatum(oid));
+        *size = DatumGetInt64(result);
+    }
+    PG_CATCH();
+    {
+        UnlockRelationOid(oid, AccessShareLock);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
 
-    result = pg_total_relation_size(&fcinfo);
-
-    /* Check for null result, since caller is clearly not expecting one */
-    if (fcinfo.isnull)
-        return 0;
-
-    return DatumGetInt64(result);
+    UnlockRelationOid(oid, AccessShareLock);
+    return true;
 }

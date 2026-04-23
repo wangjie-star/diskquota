@@ -75,6 +75,8 @@ extern void refresh_disk_quota_model(bool force);
 extern void reconcile_min_quota_reserve_files(void);
 extern void clear_min_quota_reserve_files(void);
 extern bool quota_check_common(Oid reloid);
+extern bool quota_check_common_relation(Oid nsOid, const char *nsName,
+										Oid ownerOid, const char *ownerName);
 
 /* quotaspi interface */
 extern void init_disk_quota_hook(void);

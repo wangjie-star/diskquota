@@ -485,6 +485,7 @@ on_add_db(Oid dbid, MessageResult *code)
 	}
 	PG_CATCH();
 	{
+		EmitErrorReport();
 		*code = ERR_ADD_TO_DB;
 		PG_RE_THROW();
 	}
@@ -1134,6 +1135,7 @@ process_message_box()
 	}
 	PG_CATCH();
 	{
+		EmitErrorReport();
 		error_context_stack = NULL;
 		HOLD_INTERRUPTS();
 		AbortCurrentTransaction();

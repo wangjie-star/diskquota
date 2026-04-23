@@ -12,16 +12,17 @@
 #include "postgres.h"
 
 #include "access/heapam.h"
+#include "access/genam.h"
+#include "access/relation.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "access/htup_details.h"
 #include "catalog/indexing.h"
 #include "catalog/heap.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_type.h"
 #include "common/hashfn.h"
-#include "executor/spi.h"
-#include "funcapi.h"
 #include "miscadmin.h"
 #include "storage/shmem.h"
 #include "storage/smgr.h"
@@ -47,8 +48,9 @@ static void active_table_hook_smgrextend(SMgrRelation reln,
 							  char *buffer,
 							  bool skipFsync);
 static void active_table_hook_smgrtruncate(SMgrRelation reln,
-							  ForkNumber forknum,
-							  BlockNumber blocknum);
+							  ForkNumber *forknum,
+							  int nforks,
+							  BlockNumber *nblocks);
 static void active_table_hook_smgrunlink(SMgrRelation *reln,
                               int nrels,
                               bool isRedo);
@@ -56,6 +58,7 @@ static void active_table_hook_smgrunlink(SMgrRelation *reln,
 static void report_active_table_SmgrStat(SMgrRelation reln, ActiveType at);
 static HTAB* get_active_tables_stats(void);
 static HTAB* get_all_tables_stats(void);
+static Oid get_rel_oid(Oid reltablespace, Oid relfilenode);
 
 void init_active_table_hook(void);
 void init_shm_worker_active_tables(void);
@@ -101,8 +104,9 @@ active_table_hook_smgrextend(SMgrRelation reln,
 
 static void
 active_table_hook_smgrtruncate(SMgrRelation reln,
-							  pg_attribute_unused() ForkNumber forknum,
-							  pg_attribute_unused() BlockNumber blocknum)
+							  pg_attribute_unused() ForkNumber *forknum,
+							  pg_attribute_unused() int nforks,
+							  pg_attribute_unused() BlockNumber *nblocks)
 {
 	report_active_table_SmgrStat(reln, AT_TRUNCATE);
 }
@@ -164,7 +168,7 @@ get_all_tables_stats()
 	HASHCTL ctl;
 	HeapTuple tuple;
 	Relation classRel;
-	HeapScanDesc relScan;
+	TableScanDesc relScan;
 
 	memset(&ctl, 0, sizeof(ctl));
 	ctl.keysize = sizeof(RelFileNode);
@@ -177,14 +181,15 @@ get_all_tables_stats()
 								&ctl,
 								HASH_ELEM | HASH_CONTEXT | HASH_FUNCTION);
 	
-	classRel = heap_open(RelationRelationId, AccessShareLock);
-    relScan = heap_beginscan_catalog(classRel, 0, NULL);
+	classRel = table_open(RelationRelationId, AccessShareLock);
+	relScan = table_beginscan_catalog(classRel, 0, NULL);
 
 	while ((tuple = heap_getnext(relScan, ForwardScanDirection)) != NULL)
 	{
 		Oid relOid;
 		DiskQuotaActiveTableEntry *entry;
 		RelFileNode node;
+		int64 tablesize;
 
 		Form_pg_class classForm = (Form_pg_class) GETSTRUCT(tuple);
 		if (classForm->relkind != RELKIND_RELATION &&
@@ -211,16 +216,19 @@ get_all_tables_stats()
 		node.dbNode = MyDatabaseId;
 		node.relNode = classForm->relfilenode;
 
+		if (!diskquota_get_table_size_by_oid(relOid, &tablesize))
+			continue;
+
 		entry = (DiskQuotaActiveTableEntry *) hash_search(local_table_stats_map, &node, HASH_ENTER, NULL);
 
 		entry->node = node;
 		entry->type = AT_EXTEND;
-		entry->tablesize = diskquota_get_table_size_by_oid(relOid);
+		entry->tablesize = tablesize;
 
 	}
 
-	heap_endscan(relScan);
-	heap_close(classRel, AccessShareLock);
+	table_endscan(relScan);
+	table_close(classRel, AccessShareLock);
 
     return local_table_stats_map;	
 }
@@ -295,20 +303,28 @@ get_active_tables_stats()
 	{
 		bool found;
 
-		switch (active_table_file_entry->tablestatus)
-		{
-			case TABLE_COMMIT_CREATE:
-			case TABLE_COMMIT_CHANGE:
-				relOid = RelidByRelfilenode(active_table_file_entry->node.spcNode,
-				                            active_table_file_entry->node.relNode);
-				if (relOid != InvalidOid) {
-					active_table_entry = hash_search(local_active_table_stats_map, &active_table_file_entry->node,
-					                                 HASH_ENTER, &found);
-					active_table_entry->node = active_table_file_entry->node;
-					active_table_entry->tablesize = diskquota_get_table_size_by_oid(relOid);
-					active_table_entry->type = AT_EXTEND;
-					hash_search(local_active_table_file_map, &active_table_file_entry->node, HASH_REMOVE, NULL);
-				} else {
+			switch (active_table_file_entry->tablestatus)
+			{
+				case TABLE_COMMIT_CREATE:
+				case TABLE_COMMIT_CHANGE:
+					relOid = get_rel_oid(active_table_file_entry->node.spcNode,
+					                    active_table_file_entry->node.relNode);
+					if (relOid != InvalidOid) {
+						int64 tablesize;
+
+						if (!diskquota_get_table_size_by_oid(relOid, &tablesize))
+						{
+							active_table_file_entry->ispushedback = true;
+							break;
+						}
+
+						active_table_entry = hash_search(local_active_table_stats_map, &active_table_file_entry->node,
+						                                 HASH_ENTER, &found);
+						active_table_entry->node = active_table_file_entry->node;
+						active_table_entry->tablesize = tablesize;
+						active_table_entry->type = AT_EXTEND;
+						hash_search(local_active_table_file_map, &active_table_file_entry->node, HASH_REMOVE, NULL);
+					} else {
 					active_table_file_entry->ispushedback = true;
 				}
 				break;
@@ -432,10 +448,10 @@ report_active_table_SmgrStat(SMgrRelation reln, ActiveType at)
 		{
 			entry->tablestatus = TABLE_IN_TRANSX_DELETE;
 		}
-		else
-		{
-			relOid = RelidByRelfilenode(entry->node.spcNode, entry->node.relNode);
-			tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relOid));
+			else
+			{
+				relOid = get_rel_oid(entry->node.spcNode, entry->node.relNode);
+				tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relOid));
 			if (HeapTupleIsValid(tuple))
 			{
 				rel = (Form_pg_class) GETSTRUCT(tuple);
@@ -473,4 +489,100 @@ report_active_table_SmgrStat(SMgrRelation reln, ActiveType at)
 
 	}
 	LWLockRelease(diskquota_locks.active_table_lock);
+}
+
+/*
+ * Resolve a relfilenode to pg_class.oid without SPI.
+ *
+ * We need to keep temporary relations visible here, because diskquota tracks
+ * active table changes reported from storage hooks and those changes can come
+ * from temporary tables as well.
+ *
+ * pg_class stores relations in the database default tablespace with
+ * reltablespace = 0, while the storage hooks report the real tablespace OID in
+ * RelFileNode. Search that representation first and then fall back to 0 when
+ * the caller passes the database default tablespace.
+ *
+ * Note: for temporary relations, (reltablespace, relfilenode) is not a unique
+ * identifier across backends. This function therefore returns the first catalog
+ * match for that pair, which is sufficient for the current active-table path
+ * but not a globally exact temp-table lookup.
+ */
+static Oid get_rel_oid(Oid reltablespace, Oid relfilenode)
+{
+	Oid reloid = InvalidOid;
+	Relation relation;
+	SysScanDesc scandesc;
+	HeapTuple tuple;
+	ScanKeyData skey[2];
+	Oid scan_tablespace;
+	int pass;
+
+	relation = table_open(RelationRelationId, AccessShareLock);
+
+	for (pass = 0; pass < 2; pass++)
+	{
+		scan_tablespace = reltablespace;
+
+		/*
+		 * pg_class stores 0 for relations in the database default tablespace.
+		 * Search the represented tablespace first, then fall back to 0.
+		 */
+		if (pass == 1)
+		{
+			if (reltablespace != MyDatabaseTableSpace && reltablespace != InvalidOid)
+				break;
+			scan_tablespace = 0;
+		}
+		else if (scan_tablespace == MyDatabaseTableSpace)
+		{
+			scan_tablespace = 0;
+		}
+
+		ScanKeyInit(&skey[0],
+					Anum_pg_class_reltablespace,
+					BTEqualStrategyNumber,
+					F_OIDEQ,
+					ObjectIdGetDatum(scan_tablespace));
+		ScanKeyInit(&skey[1],
+					Anum_pg_class_relfilenode,
+					BTEqualStrategyNumber,
+					F_OIDEQ,
+					ObjectIdGetDatum(relfilenode));
+
+		scandesc = systable_beginscan(relation,
+									  ClassTblspcRelfilenodeIndexId,
+									  true,
+									  NULL,
+									  2,
+									  skey);
+
+		while (HeapTupleIsValid(tuple = systable_getnext(scandesc)))
+		{
+			Form_pg_class classform = (Form_pg_class) GETSTRUCT(tuple);
+
+			if (classform->relpersistence == RELPERSISTENCE_TEMP)
+			{
+				/*
+				 * Unlike RelidByRelfilenode(), do not skip temporary relations.
+				 * diskquota needs to resolve them too when consuming active table
+				 * entries recorded by the storage hooks.
+				 */
+				reloid = classform->oid;
+				break;
+			}
+
+			if (!OidIsValid(reloid))
+				reloid = classform->oid;
+		}
+
+		systable_endscan(scandesc);
+
+		if (OidIsValid(reloid))
+			break;
+	}
+
+	table_close(relation, AccessShareLock);
+
+	return reloid;
 }

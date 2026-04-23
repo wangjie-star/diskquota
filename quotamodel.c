@@ -137,6 +137,9 @@ static void update_namespace_map(Oid namespaceoid, int64 updatesize);
 static void update_role_map(Oid owneroid, int64 updatesize);
 static void remove_namespace_map(Oid namespaceoid);
 static void remove_role_map(Oid owneroid);
+static bool namespace_has_quota(Oid namespaceoid);
+static bool role_has_quota(Oid owneroid);
+static bool should_track_relation(Oid namespaceoid, Oid owneroid);
 static bool load_quotas(void);
 static char *get_min_quota_reserve_dir(void);
 static void adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes);
@@ -499,6 +502,30 @@ remove_role_map(Oid owneroid)
 			HASH_REMOVE, NULL);
 }
 
+static bool
+namespace_has_quota(Oid namespaceoid)
+{
+	bool found;
+
+	hash_search(namespace_quota_limit_map, &namespaceoid, HASH_FIND, &found);
+	return found;
+}
+
+static bool
+role_has_quota(Oid owneroid)
+{
+	bool found;
+
+	hash_search(role_quota_limit_map, &owneroid, HASH_FIND, &found);
+	return found;
+}
+
+static bool
+should_track_relation(Oid namespaceoid, Oid owneroid)
+{
+	return namespace_has_quota(namespaceoid) || role_has_quota(owneroid);
+}
+
 /*
  * Update the current disk usage of a namespace in role_size_map.
  */
@@ -560,6 +587,7 @@ calculate_table_disk_usage(bool force)
 	while ((tuple = heap_getnext(relScan, ForwardScanDirection)) != NULL)
 	{
 		Form_pg_class classForm = (Form_pg_class) GETSTRUCT(tuple);
+		bool track_relation;
 		found = false;
 
 		if (classForm->relkind != RELKIND_RELATION &&
@@ -585,6 +613,23 @@ calculate_table_disk_usage(bool force)
 			node.spcNode = classForm->reltablespace;
 		}
 		node.relNode = classForm->relfilenode;
+		track_relation = should_track_relation(classForm->relnamespace,
+											  classForm->relowner);
+
+		if (!track_relation)
+		{
+			tsentry = (TableSizeEntry *) hash_search(table_size_map,
+												 &node,
+												 HASH_FIND,
+												 &found);
+			if (found)
+			{
+				update_namespace_map(tsentry->namespaceoid, -1 * tsentry->totalsize);
+				update_role_map(tsentry->owneroid, -1 * tsentry->totalsize);
+				hash_search(table_size_map, &node, HASH_REMOVE, NULL);
+			}
+			continue;
+		}
 
 		tsentry = (TableSizeEntry *)hash_search(table_size_map,
 		                                        &node,
@@ -661,6 +706,10 @@ calculate_table_disk_usage(bool force)
 		/* A new invisible table object found, we need to init it firstly and then do update */
 		if(!found && active_table_entry->type != AT_UNLINK)
 		{
+			if (!should_track_relation(active_table_entry->namespace,
+									   active_table_entry->owner))
+				continue;
+
 			tsentry->node = active_table_entry->node;
 			tsentry->reloid = InvalidOid;
 			tsentry->namespaceoid = active_table_entry->namespace;
@@ -668,7 +717,7 @@ calculate_table_disk_usage(bool force)
 			tsentry->totalsize = active_table_entry->tablesize;
 
 			update_namespace_map(tsentry->namespaceoid, tsentry->totalsize);
-			update_role_map(tsentry->reloid, tsentry->totalsize);
+			update_role_map(tsentry->owneroid, tsentry->totalsize);
 
 			ereport(DEBUG1, (errmsg("An active relfilenode %d:%d is added into local cache",
 			                       active_table_entry->node.relNode, active_table_entry->node.spcNode)));
@@ -676,7 +725,17 @@ calculate_table_disk_usage(bool force)
 		}
 		else if (found && active_table_entry->type != AT_UNLINK)
 		{
-			int64 oldtotalsize = tsentry->totalsize;
+			int64 oldtotalsize;
+
+			if (!should_track_relation(tsentry->namespaceoid, tsentry->owneroid))
+			{
+				update_role_map(tsentry->owneroid, -1 * tsentry->totalsize);
+				update_namespace_map(tsentry->namespaceoid, -1 * tsentry->totalsize);
+				hash_search(table_size_map, &active_table_entry->node, HASH_REMOVE, NULL);
+				continue;
+			}
+
+			oldtotalsize = tsentry->totalsize;
 			tsentry->totalsize = active_table_entry->tablesize;
 			update_namespace_map(tsentry->namespaceoid, tsentry->totalsize - oldtotalsize);
 			update_role_map(tsentry->owneroid, tsentry->totalsize - oldtotalsize);
