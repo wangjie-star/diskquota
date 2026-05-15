@@ -1,2 +1,2 @@
 create database diskquota;
-\! pg_ctl -D /tmp/pg_diskquota_test/data restart -l /dev/null 2>/dev/null >/dev/null
+\! ../../src/bin/pg_ctl/pg_ctl -D /tmp/pg_diskquota_test/data -w -t 60 restart -l /dev/null >/dev/null

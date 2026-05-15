@@ -14,8 +14,27 @@ struct DiskQuotaLocks
 	LWLock *active_table_lock;
 	LWLock *black_map_lock;
 	LWLock *message_box_lock;
+	LWLock *quota_state_lock;
 };
 typedef struct DiskQuotaLocks DiskQuotaLocks;
+
+typedef struct DiskQuotaStateKey
+{
+	Oid			targetoid;
+	Oid			databaseoid;
+	/* Distinguishes namespace quota entries from role quota entries. */
+	uint32		targettype;
+} DiskQuotaStateKey;
+
+typedef struct DiskQuotaStateEntry
+{
+	DiskQuotaStateKey key;
+	int64		limit_bytes;
+	int64		used_bytes;
+	/* Bytes reserved by active writers but not necessarily visible to worker. */
+	int64		reserved_bytes;
+	char		targetname[NAMEDATALEN];
+} DiskQuotaStateEntry;
 
 /*
  * MessageBox is used to store a message for communication between
@@ -63,6 +82,7 @@ typedef enum MessageResult MessageResult;
 
 extern DiskQuotaLocks diskquota_locks;
 extern volatile MessageBox *message_box;
+extern HTAB *disk_quota_state_map;
 
 /* enforcement interface*/
 extern void init_disk_quota_enforcement(void);
@@ -73,6 +93,7 @@ extern void init_disk_quota_shmem(void);
 extern void init_disk_quota_model(void);
 extern void refresh_disk_quota_model(bool force);
 extern void reconcile_min_quota_reserve_files(void);
+extern void resize_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes);
 extern void clear_min_quota_reserve_files(void);
 extern bool quota_check_common(Oid reloid);
 extern bool quota_check_common_relation(Oid nsOid, const char *nsName,
@@ -83,5 +104,6 @@ extern void init_disk_quota_hook(void);
 
 extern int   diskquota_naptime;
 extern int   diskquota_max_active_tables;
+extern int   diskquota_min_quota_free_space;
 
 #endif

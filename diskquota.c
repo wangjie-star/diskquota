@@ -16,6 +16,7 @@
 
 #include "access/tupdesc.h"
 #include "access/xact.h"
+#include "access/relation.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
@@ -35,12 +36,15 @@
 #include "storage/latch.h"
 #include "storage/proc.h"
 #include "tcop/utility.h"
+#include "utils/hsearch.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/formatting.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
+#include "utils/rel.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
@@ -69,6 +73,7 @@ static volatile sig_atomic_t got_sigusr1 = false;
 int	diskquota_naptime = 0;
 char *diskquota_monitored_database_list = NULL;
 int diskquota_max_active_tables = MAX_DISK_QUOTA_ACTIVE_ENTRIES;
+int diskquota_min_quota_free_space = 1024;
 
 typedef struct DiskQuotaWorkerEntry DiskQuotaWorkerEntry;
 
@@ -85,6 +90,7 @@ volatile MessageBox * message_box = NULL;
 /* using hash table to support incremental update the table size entry.*/
 static HTAB *disk_quota_worker_map = NULL;
 static object_access_hook_type next_object_access_hook;
+static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
 static int num_db = 0;
 
 /* functions of disk quota*/
@@ -98,6 +104,9 @@ static void disk_quota_sighup(SIGNAL_ARGS);
 static int64 get_size_in_mb(char *str);
 static void set_quota_internal(Oid targetoid, int64 quota_limit_mb, QuotaType type);
 static void set_min_quota_internal(Oid targetoid, int64 min_limit_mb, QuotaType type);
+static int64 get_current_usage_bytes(Oid targetoid, QuotaType type);
+static void update_shared_quota_state(Oid targetoid, int64 quota_limit_mb, QuotaType type);
+static void remove_shared_quota_state(Oid targetoid, QuotaType type);
 static int start_worker_by_dboid(Oid dbid);
 static void create_monitor_db_table();
 static inline void exec_simple_utility(const char *sql);
@@ -108,6 +117,12 @@ static void process_message_box(void);
 static void process_message_box_internal(MessageResult *code);
 static void dq_object_access_hook(ObjectAccessType access, Oid classId,
 				Oid objectId, int subId, void *arg);
+static void dq_process_utility(PlannedStmt *pstmt, const char *queryString,
+							   bool readOnlyTree, ProcessUtilityContext context,
+							   ParamListInfo params, QueryEnvironment *queryEnv,
+							   DestReceiver *dest, QueryCompletion *qc);
+static void refresh_relation_quota_state(Oid relid);
+static void refresh_shared_quota_usage(Oid targetoid, QuotaType type);
 static const char *err_code_to_err_message(MessageResult code);
 extern void diskquota_invalidate_db(Oid dbid);
 
@@ -161,9 +176,24 @@ _PG_init(void)
 							NULL,
 							NULL);
 
+	DefineCustomIntVariable("diskquota.min_quota_free_space",
+							"Minimum free disk space to keep after min quota reserve files are expanded.",
+							NULL,
+							&diskquota_min_quota_free_space,
+							1024,
+							0,
+							INT_MAX,
+							PGC_SUSET,
+							GUC_UNIT_MB,
+							NULL,
+							NULL,
+							NULL);
+
 	/* Add dq_object_access_hook to handle drop extension event.*/
 	next_object_access_hook = object_access_hook;
 	object_access_hook = dq_object_access_hook;
+	prev_ProcessUtility_hook = ProcessUtility_hook;
+	ProcessUtility_hook = dq_process_utility;
 
 	/* set up common data for diskquota launcher worker */
 	worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
@@ -179,9 +209,14 @@ _PG_init(void)
 	RegisterBackgroundWorker(&worker);
 }
 
+/*
+ * Module unload callback that restores hooks registered by diskquota.
+ */
 void
 _PG_fini(void)
 {
+	/* Restore hooks installed by _PG_init(). */
+	ProcessUtility_hook = prev_ProcessUtility_hook;
 }
 
 /*
@@ -318,14 +353,21 @@ create_monitor_db_table()
 	exec_simple_utility(sql);
 }
 
+/*
+ * Run a utility statement inside its own transaction.
+ */
 static inline void
 exec_simple_utility(const char *sql)
 {
+	/* Utility statements need a transaction even in the launcher worker. */
 	StartTransactionCommand();
 	exec_simple_spi(sql, SPI_OK_UTILITY);
 	CommitTransactionCommand();
 }
 
+/*
+ * Execute a simple SPI command and verify its expected command status.
+ */
 static void
 exec_simple_spi(const char *sql, int expected_code)
 {
@@ -342,6 +384,9 @@ exec_simple_spi(const char *sql, int expected_code)
 	PopActiveSnapshot();
 }
 
+/*
+ * Check whether a database OID still resolves to a real pg_database row.
+ */
 static bool
 is_valid_dbid(Oid dbid)
 {
@@ -396,6 +441,7 @@ start_workers_from_dblist()
 		dbid = DatumGetObjectId(dat);
 		if (!is_valid_dbid(dbid))
 		{
+			/* Save invalid dbids for future cleanup without blocking startup. */
 			fake_dbid[fake_count++] = dbid;
 			continue;
 		}
@@ -414,6 +460,9 @@ start_workers_from_dblist()
 
 }
 
+/*
+ * Persist a diskquota-enabled database so the launcher restarts it later.
+ */
 static bool
 add_db_to_config(Oid dbid)
 {
@@ -425,6 +474,9 @@ add_db_to_config(Oid dbid)
 	return true;
 }
 
+/*
+ * Remove a diskquota-enabled database from the launcher's persistent list.
+ */
 static void
 del_db_from_config(Oid dbid)
 {
@@ -714,6 +766,9 @@ set_schema_quota(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/*
+ * Set the minimum disk reservation for a role.
+ */
 Datum
 set_role_min_quota(PG_FUNCTION_ARGS)
 {
@@ -729,6 +784,7 @@ set_role_min_quota(PG_FUNCTION_ARGS)
 				 errmsg("must be superuser to set disk quota min limit")));
 	}
 
+	/* Resolve role name and user input before changing quota metadata. */
 	rolname = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	rolname = str_tolower(rolname, strlen(rolname), DEFAULT_COLLATION_OID);
 	roleoid = get_role_oid(rolname, false);
@@ -741,6 +797,9 @@ set_role_min_quota(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/*
+ * Set the minimum disk reservation for a schema.
+ */
 Datum
 set_schema_min_quota(PG_FUNCTION_ARGS)
 {
@@ -756,6 +815,7 @@ set_schema_min_quota(PG_FUNCTION_ARGS)
 				 errmsg("must be superuser to set disk quota min limit")));
 	}
 
+	/* Resolve schema name and normalize the size string for parsing. */
 	nspname = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	nspname = str_tolower(nspname, strlen(nspname), DEFAULT_COLLATION_OID);
 	namespaceoid = get_namespace_oid(nspname, false);
@@ -844,6 +904,12 @@ set_quota_internal(Oid targetoid, int64 quota_limit_mb, QuotaType type)
 		if (ret != SPI_OK_UPDATE)
 			elog(ERROR, "cannot update quota setting table, error code %d", ret);
 	}
+
+	/* Keep enforcement state in sync with SQL-visible quota metadata. */
+	if (quota_limit_mb > 0)
+		update_shared_quota_state(targetoid, quota_limit_mb, type);
+	else
+		remove_shared_quota_state(targetoid, type);
 	/*
 	 * And finish our transaction.
 	 */
@@ -851,11 +917,269 @@ set_quota_internal(Oid targetoid, int64 quota_limit_mb, QuotaType type)
 	return;
 }
 
+/*
+ * Calculate current disk usage for one schema or role quota target.
+ */
+static int64
+get_current_usage_bytes(Oid targetoid, QuotaType type)
+{
+	StringInfoData buf;
+	int ret;
+	int64 used_bytes = 0;
+	bool isnull;
+
+	initStringInfo(&buf);
+	if (type == NAMESPACE_QUOTA)
+		appendStringInfo(&buf,
+						 /*
+						  * sum(bigint) returns numeric, so cast back to bigint
+						  * before reading the result with DatumGetInt64().
+						  */
+						 "select coalesce(sum(pg_total_relation_size(oid)), 0)::bigint "
+						 "from pg_class where relnamespace = %u and relkind in ('r', 'm')",
+						 targetoid);
+	else
+		appendStringInfo(&buf,
+						 "select coalesce(sum(pg_total_relation_size(oid)), 0)::bigint "
+						 "from pg_class where relowner = %u and relkind in ('r', 'm')",
+						 targetoid);
+
+	ret = SPI_execute(buf.data, true, 1);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "cannot calculate current quota usage: error code %d", ret);
+
+	/* The query always returns one row, but keep the access defensive. */
+	if (SPI_processed > 0)
+	{
+		Datum dat = SPI_getbinval(SPI_tuptable->vals[0],
+								  SPI_tuptable->tupdesc,
+								  1,
+								  &isnull);
+		if (!isnull)
+			used_bytes = DatumGetInt64(dat);
+	}
+
+	return used_bytes;
+}
+
+/*
+ * Create or refresh shared quota state after a hard quota is configured.
+ */
+static void
+update_shared_quota_state(Oid targetoid, int64 quota_limit_mb, QuotaType type)
+{
+	DiskQuotaStateKey key;
+	DiskQuotaStateEntry *entry;
+	bool found;
+	int64 used_bytes;
+
+	used_bytes = get_current_usage_bytes(targetoid, type);
+
+	/* Shared state is keyed by database, target OID, and quota kind. */
+	memset(&key, 0, sizeof(key));
+	key.targetoid = targetoid;
+	key.databaseoid = MyDatabaseId;
+	key.targettype = (uint32) type;
+
+	LWLockAcquire(diskquota_locks.quota_state_lock, LW_EXCLUSIVE);
+	entry = (DiskQuotaStateEntry *) hash_search(disk_quota_state_map,
+												&key,
+												HASH_ENTER_NULL,
+												&found);
+	if (entry)
+	{
+		if (!found)
+		{
+			entry->key = key;
+			entry->reserved_bytes = 0;
+		}
+		entry->limit_bytes = quota_limit_mb * 1024 * 1024;
+		entry->used_bytes = used_bytes;
+		if (type == NAMESPACE_QUOTA)
+		{
+			char *nspname = get_namespace_name(targetoid);
+
+			if (nspname != NULL)
+				strlcpy(entry->targetname, nspname, NAMEDATALEN);
+			else
+				entry->targetname[0] = '\0';
+		}
+		else
+		{
+			char *rolname = GetUserNameFromId(targetoid, false);
+
+			strlcpy(entry->targetname, rolname, NAMEDATALEN);
+		}
+	}
+	else
+	{
+		elog(WARNING, "shared disk quota state map size limit reached.");
+	}
+	LWLockRelease(diskquota_locks.quota_state_lock);
+}
+
+/*
+ * Remove shared quota state after a hard quota is cleared.
+ */
+static void
+remove_shared_quota_state(Oid targetoid, QuotaType type)
+{
+	DiskQuotaStateKey key;
+
+	memset(&key, 0, sizeof(key));
+	key.targetoid = targetoid;
+	key.databaseoid = MyDatabaseId;
+	key.targettype = (uint32) type;
+
+	LWLockAcquire(diskquota_locks.quota_state_lock, LW_EXCLUSIVE);
+	hash_search(disk_quota_state_map, &key, HASH_REMOVE, NULL);
+	LWLockRelease(diskquota_locks.quota_state_lock);
+}
+
+/*
+ * Refresh used_bytes for one quota target after size-changing utility commands.
+ */
+static void
+refresh_shared_quota_usage(Oid targetoid, QuotaType type)
+{
+	DiskQuotaStateKey key;
+	DiskQuotaStateEntry *entry;
+	bool found;
+	int64 used_bytes;
+
+	if (!OidIsValid(targetoid))
+		return;
+
+	used_bytes = get_current_usage_bytes(targetoid, type);
+
+	memset(&key, 0, sizeof(key));
+	key.targetoid = targetoid;
+	key.databaseoid = MyDatabaseId;
+	key.targettype = (uint32) type;
+
+	LWLockAcquire(diskquota_locks.quota_state_lock, LW_EXCLUSIVE);
+	entry = (DiskQuotaStateEntry *) hash_search(disk_quota_state_map,
+												&key,
+												HASH_FIND,
+												&found);
+	/* Missing entries are min-quota-only or unconfigured targets. */
+	if (found)
+		entry->used_bytes = used_bytes;
+	LWLockRelease(diskquota_locks.quota_state_lock);
+}
+
+/*
+ * Refresh schema and role quota state for a relation that changed outside the
+ * normal page-extension path, such as TRUNCATE or VACUUM.
+ */
+static void
+refresh_relation_quota_state(Oid relid)
+{
+	Relation rel;
+	Oid namespaceoid;
+	Oid owneroid;
+	int ret;
+
+	if (!OidIsValid(relid))
+		return;
+
+	rel = try_relation_open(relid, AccessShareLock);
+	if (rel == NULL || rel->rd_rel == NULL)
+		return;
+
+	namespaceoid = rel->rd_rel->relnamespace;
+	owneroid = rel->rd_rel->relowner;
+	relation_close(rel, AccessShareLock);
+
+	/* get_current_usage_bytes() uses SPI, so connect around both refreshes. */
+	ret = SPI_connect();
+	if (ret != SPI_OK_CONNECT)
+		elog(ERROR, "cannot connect SPI to refresh quota state: error code %d", ret);
+	refresh_shared_quota_usage(namespaceoid, NAMESPACE_QUOTA);
+	refresh_shared_quota_usage(owneroid, ROLE_QUOTA);
+	SPI_finish();
+}
+
+/*
+ * ProcessUtility hook used to refresh quota state after utility commands that
+ * can shrink or rewrite relation storage.
+ */
+static void
+dq_process_utility(PlannedStmt *pstmt, const char *queryString,
+				   bool readOnlyTree, ProcessUtilityContext context,
+				   ParamListInfo params, QueryEnvironment *queryEnv,
+				   DestReceiver *dest, QueryCompletion *qc)
+{
+	Node *parsetree = pstmt->utilityStmt;
+
+	if (prev_ProcessUtility_hook)
+		prev_ProcessUtility_hook(pstmt, queryString, readOnlyTree, context,
+								 params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+								params, queryEnv, dest, qc);
+
+	/*
+	 * Refresh after the utility command succeeds so relation size queries see
+	 * the new storage state.
+	 */
+	if (IsBackgroundWorker || creating_extension || parsetree == NULL)
+		return;
+
+	/* Only utility commands with immediate storage-size effects are handled. */
+	switch (nodeTag(parsetree))
+	{
+		case T_TruncateStmt:
+			{
+				TruncateStmt *stmt = (TruncateStmt *) parsetree;
+				ListCell   *lc;
+
+				foreach(lc, stmt->relations)
+				{
+					RangeVar *rv = lfirst_node(RangeVar, lc);
+					Oid relid = RangeVarGetRelid(rv, AccessShareLock, true);
+
+					if (OidIsValid(relid))
+						refresh_relation_quota_state(relid);
+				}
+			}
+			break;
+		case T_VacuumStmt:
+			{
+				VacuumStmt *stmt = (VacuumStmt *) parsetree;
+				ListCell   *lc;
+
+				if (!stmt->is_vacuumcmd || stmt->rels == NIL)
+					break;
+
+				foreach(lc, stmt->rels)
+				{
+					VacuumRelation *vrel = lfirst_node(VacuumRelation, lc);
+					Oid relid = vrel->oid;
+
+					if (!OidIsValid(relid) && vrel->relation != NULL)
+						relid = RangeVarGetRelid(vrel->relation, AccessShareLock, true);
+
+					if (OidIsValid(relid))
+						refresh_relation_quota_state(relid);
+				}
+			}
+			break;
+		default:
+			break;
+	}
+}
+
+/*
+ * Persist a minimum quota and resize its reserve file to match current usage.
+ */
 static void
 set_min_quota_internal(Oid targetoid, int64 min_limit_mb, QuotaType type)
 {
 	int ret;
 	int64 current_quota_limit_mb = -1;
+	int64 used_bytes = 0;
+	int64 reserve_bytes = 0;
 	StringInfoData buf;
 
 	initStringInfo(&buf);
@@ -911,7 +1235,18 @@ set_min_quota_internal(Oid targetoid, int64 min_limit_mb, QuotaType type)
 			elog(ERROR, "cannot update min quota setting table, error code %d", ret);
 	}
 
+	if (min_limit_mb > 0)
+	{
+		/* Reserve only the bytes needed to reach the requested minimum. */
+		used_bytes = get_current_usage_bytes(targetoid, type);
+		reserve_bytes = min_limit_mb * 1024 * 1024 - used_bytes;
+		if (reserve_bytes < 0)
+			reserve_bytes = 0;
+	}
+
 	SPI_finish();
+
+	resize_min_quota_reserve_file(type, targetoid, reserve_bytes);
 }
 
 /*
@@ -1092,6 +1427,9 @@ diskquota_start_worker(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/*
+ * Apply a launcher message after it has been copied into shared memory.
+ */
 static void
 process_message_box_internal(MessageResult *code)
 {
@@ -1203,6 +1541,9 @@ out:
 				subId, arg);
 }
 
+/*
+ * Translate launcher/backend message results to user-facing error text.
+ */
 static const char *err_code_to_err_message(MessageResult code)
 {
 	switch (code)

@@ -2,6 +2,7 @@
 #define ACTIVE_TABLE_H
 
 #include "diskquota.h"
+#include "utils/rel.h"
 
 /* Type of status of returned active table objects*/
 typedef enum
@@ -24,10 +25,11 @@ typedef enum
 	AT_UNLINK = 4,
 } ActiveType;
 
-/* Cache to detect the active table list */
+/* Raw active-table event captured from storage hooks. */
 typedef struct DiskQuotaActiveTableFileEntry
 {
 	RelFileNode     node;
+	/* Namespace and owner supplied for transaction-local relations. */
 	Oid             inXnamespace;
 	Oid             inXowner;
 	ATStatus        tablestatus;
@@ -35,6 +37,7 @@ typedef struct DiskQuotaActiveTableFileEntry
 
 } DiskQuotaActiveTableFileEntry;
 
+/* Worker-facing table size entry produced from active-table events. */
 typedef struct DiskQuotaActiveTableEntry
 {
 	RelFileNode     node;
@@ -49,6 +52,7 @@ extern HTAB* pg_fetch_active_tables(bool);
 extern void init_active_table_hook(void);
 extern void init_shm_worker_active_tables(void);
 extern void init_lock_active_tables(void);
+extern void report_active_table_relation(Relation rel, ActiveType at);
 
 extern HTAB *active_tables_map;
 #endif

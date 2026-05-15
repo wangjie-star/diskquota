@@ -56,8 +56,14 @@ static void active_table_hook_smgrunlink(SMgrRelation *reln,
                               bool isRedo);
 
 static void report_active_table_SmgrStat(SMgrRelation reln, ActiveType at);
+static void report_active_table_relation_internal(RelFileNode *node,
+												  Oid namespaceoid,
+												  Oid owneroid,
+												  ActiveType at);
 static HTAB* get_active_tables_stats(void);
 static HTAB* get_all_tables_stats(void);
+static bool lookup_rel_namespace_owner(RelFileNode *node, Oid *namespaceoid,
+									   Oid *owneroid);
 static Oid get_rel_oid(Oid reltablespace, Oid relfilenode);
 
 void init_active_table_hook(void);
@@ -89,9 +95,13 @@ active_table_hook_smgrcreate(SMgrRelation reln,
 							  pg_attribute_unused() ForkNumber forknum,
 							  pg_attribute_unused() bool isRedo)
 {
+	/* Record relation creation so the worker can refresh its size later. */
 	report_active_table_SmgrStat(reln, AT_CREATE);
 }
 
+/*
+ * smgr extend hook used to mark relations whose on-disk size may grow.
+ */
 static void
 active_table_hook_smgrextend(SMgrRelation reln,
 							  pg_attribute_unused() ForkNumber forknum,
@@ -99,27 +109,55 @@ active_table_hook_smgrextend(SMgrRelation reln,
 							  pg_attribute_unused() char *buffer,
 							  pg_attribute_unused() bool skipFsync)
 {
+	/* Only the relfilenode is needed here; the worker computes the size. */
 	report_active_table_SmgrStat(reln, AT_EXTEND);
 }
 
+/*
+ * smgr truncate hook used to mark relations whose size must be recalculated.
+ */
 static void
 active_table_hook_smgrtruncate(SMgrRelation reln,
 							  pg_attribute_unused() ForkNumber *forknum,
 							  pg_attribute_unused() int nforks,
 							  pg_attribute_unused() BlockNumber *nblocks)
 {
+	/* Truncation is treated as a size-changing active-table event. */
 	report_active_table_SmgrStat(reln, AT_TRUNCATE);
 }
 
+/*
+ * smgr unlink hook used to mark one or more relations as removed.
+ */
 static void active_table_hook_smgrunlink(SMgrRelation *reln,
                                          pg_attribute_unused() int nrels,
                                          pg_attribute_unused() bool isRedo)
 {
 	int i;
+
 	for (i = 0; i < nrels; i++)
 	{
 		report_active_table_SmgrStat(reln[i], AT_UNLINK);
 	}
+}
+
+/*
+ * Report an active relation when the caller can provide namespace and owner
+ * information that may not be visible through pg_class yet.
+ */
+void
+report_active_table_relation(Relation rel, ActiveType at)
+{
+	SMgrRelation smgr;
+
+	if (rel == NULL || rel->rd_rel == NULL)
+		return;
+
+	smgr = RelationGetSmgr(rel);
+	report_active_table_relation_internal(&smgr->smgr_rnode.node,
+										  rel->rd_rel->relnamespace,
+										  rel->rd_rel->relowner,
+										  at);
 }
 
 /*
@@ -219,6 +257,7 @@ get_all_tables_stats()
 		if (!diskquota_get_table_size_by_oid(relOid, &tablesize))
 			continue;
 
+		/* Store a full snapshot entry keyed by the storage relfilenode. */
 		entry = (DiskQuotaActiveTableEntry *) hash_search(local_table_stats_map, &node, HASH_ENTER, NULL);
 
 		entry->node = node;
@@ -302,7 +341,10 @@ get_active_tables_stats()
 	while ((active_table_file_entry = (DiskQuotaActiveTableFileEntry *) hash_seq_search(&iter)) != NULL)
 	{
 		bool found;
+		Oid namespaceoid;
+		Oid owneroid;
 
+			/* Convert raw storage events into quota model updates. */
 			switch (active_table_file_entry->tablestatus)
 			{
 				case TABLE_COMMIT_CREATE:
@@ -330,12 +372,31 @@ get_active_tables_stats()
 				break;
 			case TABLE_IN_TRANSX_CHANGE:
 			case TABLE_IN_TRANSX_CREATE:
+				namespaceoid = active_table_file_entry->inXnamespace;
+				owneroid = active_table_file_entry->inXowner;
+
+				/*
+				 * Relation-aware callers can store owner/namespace before the
+				 * catalog lookup succeeds. Fall back to pg_class only when that
+				 * transaction-local metadata was not captured.
+				 */
+				if (!OidIsValid(namespaceoid) || !OidIsValid(owneroid))
+				{
+					if (!lookup_rel_namespace_owner(&active_table_file_entry->node,
+													&namespaceoid,
+													&owneroid))
+					{
+						active_table_file_entry->ispushedback = true;
+						break;
+					}
+				}
+
 				active_table_entry = hash_search(local_active_table_stats_map, &active_table_file_entry->node,
 				                                 HASH_ENTER, &found);
 				active_table_entry->node = active_table_file_entry->node;
 				active_table_entry->tablesize = diskquota_get_table_size_by_relfilenode(&active_table_entry->node);
-				active_table_entry->namespace = active_table_file_entry->inXnamespace;
-				active_table_entry->owner = active_table_file_entry->inXowner;
+				active_table_entry->namespace = namespaceoid;
+				active_table_entry->owner = owneroid;
 				active_table_entry->type = AT_EXTEND;
 				hash_search(local_active_table_file_map, &active_table_file_entry->node, HASH_REMOVE, NULL);
 				break;
@@ -373,6 +434,7 @@ get_active_tables_stats()
 			entry = hash_search(active_tables_map, &active_table_file_entry->node, HASH_ENTER_NULL, &found);
 			if (entry)
 			{
+				/* Keep unresolved events for the next worker cycle. */
 				*entry = *active_table_file_entry;
 			}
 		}
@@ -392,30 +454,57 @@ get_active_tables_stats()
 static void
 report_active_table_SmgrStat(SMgrRelation reln, ActiveType at)
 {
+	report_active_table_relation_internal(&reln->smgr_rnode.node,
+										  InvalidOid,
+										  InvalidOid,
+										  at);
+}
+
+static void
+report_active_table_relation_internal(RelFileNode *node, Oid namespaceoid,
+									  Oid owneroid, ActiveType at)
+{
 	DiskQuotaActiveTableFileEntry *entry = NULL;
 	bool found = false;
 
 	/* ignore the system table relfilenode */
-	if (reln->smgr_rnode.node.relNode < FirstNormalObjectId)
+	if (node->relNode < FirstNormalObjectId)
 		return;
 
 	LWLockAcquire(diskquota_locks.active_table_lock, LW_EXCLUSIVE);
-	entry = hash_search(active_tables_map, &reln->smgr_rnode.node, HASH_ENTER_NULL, &found);
+	entry = hash_search(active_tables_map, node, HASH_ENTER_NULL, &found);
 	if (entry && !entry->ispushedback)
 	{
-		entry->node = reln->smgr_rnode.node;
+		entry->node = *node;
+
+		/*
+		 * A relation-aware caller already supplied transaction-local owner and
+		 * namespace info for this relfilenode. Do not overwrite it with the
+		 * generic smgr hook path, or the worker will stop seeing in-flight size
+		 * changes for uncommitted relations.
+		 */
+		if (at != AT_UNLINK &&
+			!OidIsValid(namespaceoid) &&
+			(entry->tablestatus == TABLE_IN_TRANSX_CHANGE ||
+			 entry->tablestatus == TABLE_IN_TRANSX_CREATE ||
+			 entry->tablestatus == TABLE_IN_TRANSX_DELETE))
+		{
+			LWLockRelease(diskquota_locks.active_table_lock);
+			return;
+		}
+
 		switch (at)
 		{
 			case AT_EXTEND :
 			case AT_TRUNCATE :
-				entry->tablestatus = TABLE_COMMIT_CHANGE;
-				entry->inXnamespace = InvalidOid;
-				entry->inXowner = InvalidOid;
+				entry->tablestatus = OidIsValid(namespaceoid) ? TABLE_IN_TRANSX_CHANGE : TABLE_COMMIT_CHANGE;
+				entry->inXnamespace = namespaceoid;
+				entry->inXowner = owneroid;
 				break;
 			case AT_CREATE:
-				entry->tablestatus = TABLE_COMMIT_CREATE;
-				entry->inXnamespace = InvalidOid;
-				entry->inXowner = InvalidOid; 
+				entry->tablestatus = OidIsValid(namespaceoid) ? TABLE_IN_TRANSX_CREATE : TABLE_COMMIT_CREATE;
+				entry->inXnamespace = namespaceoid;
+				entry->inXowner = owneroid;
 				break;
 			case AT_UNLINK:
 				entry->tablestatus = TABLE_COMMIT_DELETE;
@@ -435,10 +524,6 @@ report_active_table_SmgrStat(SMgrRelation reln, ActiveType at)
 	 */
 	else if (entry && found && entry->ispushedback)
 	{
-		Oid relOid;
-		HeapTuple tuple;
-		Form_pg_class rel;
-	
 		/* 
 		 * If the entry status is TABLE_NOT_FOUND, but its action type is AT_UNLINK. This means
 		 * the transaction is under committing or aborting, hence we just need ignore this active
@@ -447,40 +532,33 @@ report_active_table_SmgrStat(SMgrRelation reln, ActiveType at)
 		if (at == AT_UNLINK)
 		{
 			entry->tablestatus = TABLE_IN_TRANSX_DELETE;
+			entry->inXnamespace = InvalidOid;
+			entry->inXowner = InvalidOid;
 		}
-			else
+		else
+		{
+			/*
+			 * The worker pushed this event back because the relation was not
+			 * visible yet. Preserve the transaction-local owner/namespace
+			 * supplied by relation-aware reporting instead of doing another
+			 * catalog lookup while the relation may still be uncommitted.
+			 */
+			entry->inXnamespace = namespaceoid;
+			entry->inXowner = owneroid;
+			switch (at)
 			{
-				relOid = get_rel_oid(entry->node.spcNode, entry->node.relNode);
-				tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relOid));
-			if (HeapTupleIsValid(tuple))
-			{
-				rel = (Form_pg_class) GETSTRUCT(tuple);
-				entry->inXnamespace = rel->relnamespace;
-				entry->inXowner = rel->relowner;
-				switch (at)
-				{
-				case AT_EXTEND :
-				case AT_TRUNCATE :
-					entry->tablestatus = TABLE_IN_TRANSX_CHANGE;
-					break;
-				case AT_CREATE:
-					entry->tablestatus = TABLE_IN_TRANSX_CREATE;
-					break;
-				default:
-					entry->tablestatus = TABLE_UNKNOWN;
-					break;
-				}
-				ReleaseSysCache(tuple);
-			}
-			else
-			{
-				ereport(LOG, (errmsg("Unknown database file with tablespace:relfilenode is %d:%d"
-									 ,entry->node.spcNode, entry->node.relNode)));
+			case AT_EXTEND :
+			case AT_TRUNCATE :
+				entry->tablestatus = TABLE_IN_TRANSX_CHANGE;
+				break;
+			case AT_CREATE:
+				entry->tablestatus = TABLE_IN_TRANSX_CREATE;
+				break;
+			default:
 				entry->tablestatus = TABLE_UNKNOWN;
-
+				break;
 			}
 		}
-
 	}
 	else if (entry == NULL)
 	{
@@ -585,4 +663,34 @@ static Oid get_rel_oid(Oid reltablespace, Oid relfilenode)
 	table_close(relation, AccessShareLock);
 
 	return reloid;
+}
+
+/*
+ * Look up namespace and owner for a relfilenode before the worker can account
+ * for its active-table size entry.
+ */
+static bool
+lookup_rel_namespace_owner(RelFileNode *node, Oid *namespaceoid, Oid *owneroid)
+{
+	Oid			relOid;
+	HeapTuple	tuple;
+	Form_pg_class rel;
+
+	*namespaceoid = InvalidOid;
+	*owneroid = InvalidOid;
+
+	relOid = get_rel_oid(node->spcNode, node->relNode);
+	if (!OidIsValid(relOid))
+		return false;
+
+	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relOid));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+
+	rel = (Form_pg_class) GETSTRUCT(tuple);
+	*namespaceoid = rel->relnamespace;
+	*owneroid = rel->relowner;
+	ReleaseSysCache(tuple);
+
+	return true;
 }

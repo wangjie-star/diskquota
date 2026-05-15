@@ -39,6 +39,7 @@ diskquota_get_table_size_by_relfilenode(RelFileNode *rfn)
 
     for (forkNum = 0; forkNum <= MAX_FORKNUM; forkNum++)
     {
+        /* Sum every segment file for each fork of this relfilenode. */
         relationpath = relpathperm(*rfn, forkNum);
         size = 0;
 
@@ -84,6 +85,7 @@ diskquota_get_table_size_by_oid(Oid oid, int64 *size)
     if (!ConditionalLockRelationOid(oid, AccessShareLock))
         return false;
 
+    /* Use PostgreSQL's built-in size function while holding a relation lock. */
     PG_TRY();
     {
         result = DirectFunctionCall1(pg_total_relation_size, ObjectIdGetDatum(oid));

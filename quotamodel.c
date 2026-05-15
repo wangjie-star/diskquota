@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "access/heapam.h"
@@ -45,6 +46,7 @@
 #include "utils/lsyscache.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/wait_event.h"
 
 #include "activetable.h"
 #include "diskquota.h"
@@ -57,6 +59,10 @@
 /* per database level max size of black list */
 #define MAX_LOCAL_DISK_QUOTA_BLACK_ENTRIES 8192
 #define MIN_QUOTA_RESERVE_DIR "diskquota_min_reserve"
+#if !(defined(HAVE_POSIX_FALLOCATE) && defined(__linux__))
+/* Write reserve files in bounded chunks on platforms without fallocate. */
+#define DISKQUOTA_RESERVE_WRITE_CHUNK_SIZE (1024 * 1024)
+#endif
 
 typedef struct TableSizeEntry TableSizeEntry;
 typedef struct NamespaceSizeEntry NamespaceSizeEntry;
@@ -124,6 +130,9 @@ static HTAB *role_quota_limit_map = NULL;
 static HTAB *disk_quota_black_map = NULL;
 static HTAB *local_disk_quota_black_map = NULL;
 
+/* Shared live quota state used by foreground writers for fast enforcement. */
+HTAB *disk_quota_state_map = NULL;
+
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 
 /* functions to refresh disk quota model*/
@@ -140,9 +149,18 @@ static void remove_role_map(Oid owneroid);
 static bool namespace_has_quota(Oid namespaceoid);
 static bool role_has_quota(Oid owneroid);
 static bool should_track_relation(Oid namespaceoid, Oid owneroid);
+static void sync_quota_state(Oid targetOid, int64 current_usage, QuotaType type);
+static void cleanup_stale_quota_state_map(void);
 static bool load_quotas(void);
 static char *get_min_quota_reserve_dir(void);
-static void adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes);
+#if !(defined(HAVE_POSIX_FALLOCATE) && defined(__linux__))
+static int write_zeroes_to_reserve_file(File file, int64 target_bytes);
+#endif
+static bool min_quota_reserve_has_space(const char *dir, const char *path,
+										int64 target_bytes);
+static void adjust_min_quota_reserve_file(QuotaType type, Oid targetoid,
+										  int64 target_bytes,
+										  bool check_free_space);
 static void truncate_all_min_quota_files(void);
 
 static Size DiskQuotaShmemSize(void);
@@ -159,18 +177,26 @@ DiskQuotaShmemSize(void)
 
 	size = sizeof(MessageBox);
 	size = add_size(size, hash_estimate_size(MAX_DISK_QUOTA_BLACK_ENTRIES, sizeof(BlackMapEntry)));
+	/* Reserve shared memory for live usage and reservation accounting. */
+	size = add_size(size, hash_estimate_size(MAX_DISK_QUOTA_BLACK_ENTRIES, sizeof(DiskQuotaStateEntry)));
 	size = add_size(size, hash_estimate_size(diskquota_max_active_tables, sizeof(DiskQuotaActiveTableEntry)));
 	return size;
 }
 
+/*
+ * Attach diskquota's global lock pointers to the named LWLock tranche.
+ */
 static void
 init_lwlocks(void)
 {
 	LWLockPadded *base;
+
+	/* Map the named tranche slots to the locks used by diskquota. */
 	base = GetNamedLWLockTranche("diskquota_locks");
 	diskquota_locks.active_table_lock = &base[0].lock;
 	diskquota_locks.black_map_lock = &base[1].lock;
 	diskquota_locks.message_box_lock = &base[2].lock;
+	diskquota_locks.quota_state_lock = &base[3].lock;
 }
 /*
  * DiskQuotaShmemInit
@@ -187,6 +213,7 @@ disk_quota_shmem_startup(void)
 
 	disk_quota_black_map = NULL;
 
+	/* Shared memory maps and locks must be initialized under this lock. */
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 
 	init_lwlocks();
@@ -207,6 +234,16 @@ disk_quota_shmem_startup(void)
 									&hash_ctl,
 									HASH_ELEM | HASH_FUNCTION);
 
+	memset(&hash_ctl, 0, sizeof(hash_ctl));
+	hash_ctl.keysize = sizeof(DiskQuotaStateKey);
+	hash_ctl.entrysize = sizeof(DiskQuotaStateEntry);
+	hash_ctl.hash = tag_hash;
+	disk_quota_state_map = ShmemInitHash("diskquota shared quota state",
+									INIT_DISK_QUOTA_BLACK_ENTRIES,
+									MAX_DISK_QUOTA_BLACK_ENTRIES,
+									&hash_ctl,
+									HASH_ELEM | HASH_FUNCTION);
+
 	init_shm_worker_active_tables();
 
 	LWLockRelease(AddinShmemInitLock);
@@ -221,7 +258,7 @@ init_disk_quota_shmem(void)
 	 * resources in pgss_shmem_startup().
 	 */
 	RequestAddinShmemSpace(DiskQuotaShmemSize());
-	RequestNamedLWLockTranche("diskquota_locks", 3);
+	RequestNamedLWLockTranche("diskquota_locks", 4);
 
 	/*
 	 * Install startup hook to initialize our shared memory.
@@ -334,6 +371,8 @@ refresh_disk_quota_usage(bool force)
 	calculate_table_disk_usage(force);
 	calculate_schema_disk_usage();
 	calculate_role_disk_usage();
+	/* Drop shared enforcement state after quota rows disappear. */
+	cleanup_stale_quota_state_map();
 	reconcile_min_quota_reserve_files();
 	/* copy local black map back to shared black map */
 	flush_local_black_map();
@@ -429,6 +468,24 @@ static void check_disk_quota_by_oid(Oid targetOid, int64 current_usage, QuotaTyp
 		return;
 	}
 
+	/*
+	 * Min quota-only entries are kept in the quota maps so reserve files can
+	 * be reconciled, but they must not participate in quota enforcement.
+	 */
+	if (quota_entry->limitsize <= 0)
+	{
+		memset(&keyitem, 0, sizeof(BlackMapEntry));
+		keyitem.targetoid = targetOid;
+		keyitem.databaseoid = MyDatabaseId;
+		keyitem.targettype = (uint32)type;
+		localblackentry = (LocalBlackMapEntry*) hash_search(local_disk_quota_black_map,
+					&keyitem,
+					HASH_ENTER, &found);
+		localblackentry->isexceeded = false;
+		return;
+	}
+
+	sync_quota_state(targetOid, current_usage, type);
 	quota_limit_mb = quota_entry->limitsize;
 	current_usage_mb = current_usage / (1024 *1024);
 	if(current_usage_mb >= quota_limit_mb)
@@ -502,15 +559,22 @@ remove_role_map(Oid owneroid)
 			HASH_REMOVE, NULL);
 }
 
+/*
+ * Return whether a namespace has any configured quota entry.
+ */
 static bool
 namespace_has_quota(Oid namespaceoid)
 {
 	bool found;
 
+	/* A namespace is tracked only when a limit or min quota is configured. */
 	hash_search(namespace_quota_limit_map, &namespaceoid, HASH_FIND, &found);
 	return found;
 }
 
+/*
+ * Return whether a role has any configured quota entry.
+ */
 static bool
 role_has_quota(Oid owneroid)
 {
@@ -520,10 +584,115 @@ role_has_quota(Oid owneroid)
 	return found;
 }
 
+/*
+ * Decide whether a relation should stay in the worker's size cache.
+ */
 static bool
 should_track_relation(Oid namespaceoid, Oid owneroid)
 {
 	return namespace_has_quota(namespaceoid) || role_has_quota(owneroid);
+}
+
+/*
+ * Synchronize the shared quota state for one quota target.
+ *
+ * Writers consult this state for fast enforcement, while the worker refreshes
+ * used_bytes from its model to keep it close to reality.
+ */
+static void
+sync_quota_state(Oid targetOid, int64 current_usage, QuotaType type)
+{
+	bool found;
+	DiskQuotaStateKey keyitem;
+	DiskQuotaStateEntry *entry;
+	QuotaLimitEntry *quota_entry;
+
+	if (type == NAMESPACE_QUOTA)
+		quota_entry = (QuotaLimitEntry *) hash_search(namespace_quota_limit_map,
+													  &targetOid,
+													  HASH_FIND,
+													  &found);
+	else
+		quota_entry = (QuotaLimitEntry *) hash_search(role_quota_limit_map,
+													  &targetOid,
+													  HASH_FIND,
+													  &found);
+	if (!found)
+		return;
+
+	/* The shared state key is scoped by database and quota target type. */
+	memset(&keyitem, 0, sizeof(keyitem));
+	keyitem.targetoid = targetOid;
+	keyitem.databaseoid = MyDatabaseId;
+	keyitem.targettype = (uint32) type;
+
+	LWLockAcquire(diskquota_locks.quota_state_lock, LW_EXCLUSIVE);
+	entry = (DiskQuotaStateEntry *) hash_search(disk_quota_state_map,
+												&keyitem,
+												HASH_ENTER_NULL,
+												&found);
+	if (entry)
+	{
+		if (!found)
+		{
+			entry->key = keyitem;
+			entry->reserved_bytes = 0;
+		}
+		entry->limit_bytes = quota_entry->limitsize * 1024 * 1024;
+		entry->used_bytes = current_usage;
+		if (type == NAMESPACE_QUOTA)
+		{
+			char *nspname = get_namespace_name(targetOid);
+
+			if (nspname != NULL)
+				strlcpy(entry->targetname, nspname, NAMEDATALEN);
+			else
+				entry->targetname[0] = '\0';
+		}
+		else
+		{
+			char *rolname = GetUserNameFromId(targetOid, false);
+
+			strlcpy(entry->targetname, rolname, NAMEDATALEN);
+		}
+	}
+	else
+	{
+		elog(WARNING, "shared disk quota state map size limit reached.");
+	}
+	LWLockRelease(diskquota_locks.quota_state_lock);
+}
+
+/*
+ * Remove shared quota-state entries whose configuration was deleted.
+ *
+ * Entries with outstanding reservations are kept until writers release them.
+ */
+static void
+cleanup_stale_quota_state_map(void)
+{
+	HASH_SEQ_STATUS iter;
+	DiskQuotaStateEntry *entry;
+
+	LWLockAcquire(diskquota_locks.quota_state_lock, LW_EXCLUSIVE);
+	hash_seq_init(&iter, disk_quota_state_map);
+	while ((entry = hash_seq_search(&iter)) != NULL)
+	{
+		bool keep_entry = true;
+
+		if (entry->key.databaseoid != MyDatabaseId)
+			continue;
+
+		/* Keep configured targets; stale unreserved entries can be removed. */
+		if (entry->key.targettype == NAMESPACE_QUOTA)
+			keep_entry = namespace_has_quota(entry->key.targetoid);
+		else if (entry->key.targettype == ROLE_QUOTA)
+			keep_entry = role_has_quota(entry->key.targetoid);
+
+		if (!keep_entry && entry->reserved_bytes == 0)
+			hash_search(disk_quota_state_map, &entry->key, HASH_REMOVE, NULL);
+	}
+	LWLockRelease(diskquota_locks.quota_state_lock);
 }
 
 /*
@@ -565,7 +734,7 @@ calculate_table_disk_usage(bool force)
 	bool active_tbl_found = false;
 	Relation	classRel;
 	HeapTuple	tuple;
-	HeapScanDesc relScan;
+	TableScanDesc relScan;
 	RelFileNode node;
 	TableSizeEntry *tsentry = NULL;
 	Oid			relOid;
@@ -573,8 +742,8 @@ calculate_table_disk_usage(bool force)
 	HTAB *local_active_table_stat_map;
 	DiskQuotaActiveTableEntry *active_table_entry;
 
-	classRel = heap_open(RelationRelationId, AccessShareLock);
-	relScan = heap_beginscan_catalog(classRel, 0, NULL);
+	classRel = table_open(RelationRelationId, AccessShareLock);
+	relScan = table_beginscan_catalog(classRel, 0, NULL);
 
 	/* TODO: init process could be separated to speed up processing */
 	local_active_table_stat_map = pg_fetch_active_tables(force);
@@ -689,8 +858,8 @@ calculate_table_disk_usage(bool force)
 		}
 	}
 
-	heap_endscan(relScan);
-	heap_close(classRel, AccessShareLock);
+	table_endscan(relScan);
+	table_close(classRel, AccessShareLock);
 
 	/* process table objects that are not (visible) in catalog yet */
 	hash_seq_init(&iter, local_active_table_stat_map);
@@ -706,6 +875,11 @@ calculate_table_disk_usage(bool force)
 		/* A new invisible table object found, we need to init it firstly and then do update */
 		if(!found && active_table_entry->type != AT_UNLINK)
 		{
+			/*
+			 * In-transaction relfilenodes may not have pg_class rows visible
+			 * yet, so use the namespace/owner captured by active-table
+			 * relation-aware reporting.
+			 */
 			if (!should_track_relation(active_table_entry->namespace,
 									   active_table_entry->owner))
 				continue;
@@ -775,6 +949,9 @@ static void calculate_schema_disk_usage(void)
 	HeapTuple	tuple;
 	HASH_SEQ_STATUS iter;
 	NamespaceSizeEntry* nsentry;
+	QuotaLimitEntry *quota_entry;
+	Oid namespaceoid;
+	bool found;
 	hash_seq_init(&iter, namespace_size_map);
 
 	while ((nsentry = hash_seq_search(&iter)) != NULL)
@@ -786,8 +963,21 @@ static void calculate_schema_disk_usage(void)
 			remove_namespace_map(nsentry->namespaceoid);
 			continue;
 		}
-		ReleaseSysCache(tuple);
-		check_disk_quota_by_oid(nsentry->namespaceoid, nsentry->totalsize, NAMESPACE_QUOTA);
+			ReleaseSysCache(tuple);
+			check_disk_quota_by_oid(nsentry->namespaceoid, nsentry->totalsize, NAMESPACE_QUOTA);
+	}
+
+	hash_seq_init(&iter, namespace_quota_limit_map);
+	while ((quota_entry = hash_seq_search(&iter)) != NULL)
+	{
+		namespaceoid = quota_entry->targetoid;
+		nsentry = (NamespaceSizeEntry *) hash_search(namespace_size_map,
+													 &namespaceoid,
+													 HASH_FIND,
+													 &found);
+		/* A configured namespace with no tracked relations still has usage 0. */
+		if (!found)
+			check_disk_quota_by_oid(namespaceoid, 0, NAMESPACE_QUOTA);
 	}
 }
 
@@ -800,6 +990,9 @@ static void calculate_role_disk_usage(void)
 	HeapTuple	tuple;
 	HASH_SEQ_STATUS iter;
 	RoleSizeEntry* rolentry;
+	QuotaLimitEntry *quota_entry;
+	Oid owneroid;
+	bool found;
 	hash_seq_init(&iter, role_size_map);
 
 	while ((rolentry = hash_seq_search(&iter)) != NULL)
@@ -811,8 +1004,21 @@ static void calculate_role_disk_usage(void)
 			remove_role_map(rolentry->owneroid);
 			continue;
 		}
-		ReleaseSysCache(tuple);
-		check_disk_quota_by_oid(rolentry->owneroid, rolentry->totalsize, ROLE_QUOTA);
+			ReleaseSysCache(tuple);
+			check_disk_quota_by_oid(rolentry->owneroid, rolentry->totalsize, ROLE_QUOTA);
+	}
+
+	hash_seq_init(&iter, role_quota_limit_map);
+	while ((quota_entry = hash_seq_search(&iter)) != NULL)
+	{
+		owneroid = quota_entry->targetoid;
+		rolentry = (RoleSizeEntry *) hash_search(role_size_map,
+												 &owneroid,
+												 HASH_FIND,
+												 &found);
+		/* A configured role with no tracked relations still has usage 0. */
+		if (!found)
+			check_disk_quota_by_oid(owneroid, 0, ROLE_QUOTA);
 	}
 }
 
@@ -833,8 +1039,8 @@ load_quotas(void)
 	Relation	rel;
 
 	rv = makeRangeVar("diskquota", "quota_config", -1);
-	rel = heap_openrv_extended(rv, AccessShareLock, true);
-	if (!rel)
+	rel = table_openrv_extended(rv, AccessShareLock, true);
+	if (!RelationIsValid(rel))
 	{
 		/* configuration table is missing. */
 		elog(LOG, "configuration table \"quota_config\" is missing in database \"%s\"," 
@@ -842,7 +1048,7 @@ load_quotas(void)
 			 get_database_name(MyDatabaseId));
 		return false;
 	}
-	heap_close(rel, NoLock);
+	table_close(rel, NoLock);
 
 	/* clear entries in quota limit map*/
 	hash_seq_init(&iter, namespace_quota_limit_map);
@@ -955,47 +1161,165 @@ quota_check_common(Oid reloid)
 {
 	Oid ownerOid = InvalidOid;
 	Oid nsOid = InvalidOid;
-	bool found;
-	BlackMapEntry keyitem;
-	memset(&keyitem, 0, sizeof(BlackMapEntry));
+	const char *nsName = NULL;
+	const char *ownerName = NULL;
+
 	get_rel_owner_schema(reloid, &ownerOid, &nsOid);
+
+	if (OidIsValid(nsOid))
+		nsName = get_namespace_name(nsOid);
+	if (OidIsValid(ownerOid))
+		ownerName = GetUserNameFromId(ownerOid, false);
+
+	return quota_check_common_relation(nsOid, nsName, ownerOid, ownerName);
+}
+
+bool
+quota_check_common_relation(Oid nsOid, const char *nsName,
+							Oid ownerOid, const char *ownerName)
+{
+	BlackMapEntry keyitem;
+	bool ns_blacklisted = false;
+	bool role_blacklisted = false;
+	bool ns_state_exceeded = false;
+	bool role_state_exceeded = false;
+
+	memset(&keyitem, 0, sizeof(BlackMapEntry));
 	LWLockAcquire(diskquota_locks.black_map_lock, LW_SHARED);
 
-	if ( nsOid != InvalidOid)
+	/* First check the worker-maintained blacklist for schema and role. */
+	if (nsOid != InvalidOid)
 	{
 		keyitem.targetoid = nsOid;
 		keyitem.databaseoid = MyDatabaseId;
 		keyitem.targettype = NAMESPACE_QUOTA;
-		hash_search(disk_quota_black_map,
-				&keyitem,
-				HASH_FIND, &found);
-		if (found)
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_DISK_FULL),
-					 errmsg("schema's disk space quota exceeded with name:%s", get_namespace_name(nsOid))));
-			return false;
-		}
-
+		hash_search(disk_quota_black_map, &keyitem, HASH_FIND, &ns_blacklisted);
 	}
 
-	if ( ownerOid != InvalidOid)
+	if (ownerOid != InvalidOid)
 	{
 		keyitem.targetoid = ownerOid;
 		keyitem.databaseoid = MyDatabaseId;
 		keyitem.targettype = ROLE_QUOTA;
-		hash_search(disk_quota_black_map,
-				&keyitem,
-				HASH_FIND, &found);
-		if (found)
+		hash_search(disk_quota_black_map, &keyitem, HASH_FIND, &role_blacklisted);
+	}
+	LWLockRelease(diskquota_locks.black_map_lock);
+
+	/* Then check shared quota state, which can be fresher than the blacklist. */
+	if (nsOid != InvalidOid)
+	{
+		DiskQuotaStateKey statekey;
+		DiskQuotaStateEntry *state;
+		bool found;
+
+		memset(&statekey, 0, sizeof(DiskQuotaStateKey));
+		statekey.targetoid = nsOid;
+		statekey.databaseoid = MyDatabaseId;
+		statekey.targettype = NAMESPACE_QUOTA;
+
+		LWLockAcquire(diskquota_locks.quota_state_lock, LW_SHARED);
+		state = (DiskQuotaStateEntry *) hash_search(disk_quota_state_map,
+													&statekey,
+													HASH_FIND,
+													&found);
+		if (found && state->used_bytes >= state->limit_bytes)
+			ns_state_exceeded = true;
+		LWLockRelease(diskquota_locks.quota_state_lock);
+	}
+
+	if (ownerOid != InvalidOid)
+	{
+		DiskQuotaStateKey statekey;
+		DiskQuotaStateEntry *state;
+		bool found;
+
+		memset(&statekey, 0, sizeof(DiskQuotaStateKey));
+		statekey.targetoid = ownerOid;
+		statekey.databaseoid = MyDatabaseId;
+		statekey.targettype = ROLE_QUOTA;
+
+		LWLockAcquire(diskquota_locks.quota_state_lock, LW_SHARED);
+		state = (DiskQuotaStateEntry *) hash_search(disk_quota_state_map,
+													&statekey,
+													HASH_FIND,
+													&found);
+		if (found && state->used_bytes >= state->limit_bytes)
+			role_state_exceeded = true;
+		LWLockRelease(diskquota_locks.quota_state_lock);
+	}
+
+	if (ns_blacklisted || ns_state_exceeded)
+	{
+		DiskQuotaStateKey statekey;
+		DiskQuotaStateEntry *state;
+		bool found;
+		bool still_exceeded = true;
+
+		memset(&statekey, 0, sizeof(DiskQuotaStateKey));
+		statekey.targetoid = nsOid;
+		statekey.databaseoid = MyDatabaseId;
+		statekey.targettype = NAMESPACE_QUOTA;
+
+		LWLockAcquire(diskquota_locks.quota_state_lock, LW_SHARED);
+		state = (DiskQuotaStateEntry *) hash_search(disk_quota_state_map,
+													&statekey,
+													HASH_FIND,
+													&found);
+		if (found && state->used_bytes < state->limit_bytes)
+			still_exceeded = false;
+		LWLockRelease(diskquota_locks.quota_state_lock);
+
+		if (still_exceeded)
 		{
+			elog(LOG,
+				 "[diskquota][blackmap] schema target=%u db=%u name=%s",
+				 nsOid,
+				 MyDatabaseId,
+				 nsName != NULL ? nsName : "<unknown>");
 			ereport(ERROR,
 					(errcode(ERRCODE_DISK_FULL),
-					 errmsg("role's disk space quota exceeded with name:%s", GetUserNameFromId(ownerOid, false))));
+					 errmsg("schema's disk space quota exceeded with name:%s",
+							nsName != NULL ? nsName : "<unknown>")));
 			return false;
 		}
 	}
-	LWLockRelease(diskquota_locks.black_map_lock);
+
+	if (role_blacklisted || role_state_exceeded)
+	{
+		DiskQuotaStateKey statekey;
+		DiskQuotaStateEntry *state;
+		bool found;
+		bool still_exceeded = true;
+
+		memset(&statekey, 0, sizeof(DiskQuotaStateKey));
+		statekey.targetoid = ownerOid;
+		statekey.databaseoid = MyDatabaseId;
+		statekey.targettype = ROLE_QUOTA;
+
+		LWLockAcquire(diskquota_locks.quota_state_lock, LW_SHARED);
+		state = (DiskQuotaStateEntry *) hash_search(disk_quota_state_map,
+													&statekey,
+													HASH_FIND,
+													&found);
+		if (found && state->used_bytes < state->limit_bytes)
+			still_exceeded = false;
+		LWLockRelease(diskquota_locks.quota_state_lock);
+
+		if (still_exceeded)
+		{
+			elog(LOG,
+				 "[diskquota][blackmap] role target=%u db=%u name=%s",
+				 ownerOid,
+				 MyDatabaseId,
+				 ownerName != NULL ? ownerName : "<unknown>");
+			ereport(ERROR,
+					(errcode(ERRCODE_DISK_FULL),
+					 errmsg("role's disk space quota exceeded with name:%s",
+							ownerName != NULL ? ownerName : "<unknown>")));
+			return false;
+		}
+	}
+
 	return true;
 }
 
@@ -1006,6 +1330,7 @@ void
 diskquota_invalidate_db(Oid dbid)
 {
 	BlackMapEntry * entry;
+	DiskQuotaStateEntry *state_entry;
 	HASH_SEQ_STATUS iter;
 	LWLockAcquire(diskquota_locks.black_map_lock, LW_EXCLUSIVE);
 	hash_seq_init(&iter, disk_quota_black_map);
@@ -1017,22 +1342,149 @@ diskquota_invalidate_db(Oid dbid)
 		}
 	}
 	LWLockRelease(diskquota_locks.black_map_lock);
+
+	LWLockAcquire(diskquota_locks.quota_state_lock, LW_EXCLUSIVE);
+	hash_seq_init(&iter, disk_quota_state_map);
+	while ((state_entry = hash_seq_search(&iter)) != NULL)
+	{
+		if (state_entry->key.databaseoid == dbid)
+			hash_search(disk_quota_state_map, &state_entry->key, HASH_REMOVE, NULL);
+	}
+	LWLockRelease(diskquota_locks.quota_state_lock);
 }
 
+/*
+ * Build the directory path used for minimum-quota reserve files.
+ */
 static char *
 get_min_quota_reserve_dir(void)
 {
 	return psprintf("%s/%s", DataDir, MIN_QUOTA_RESERVE_DIR);
 }
 
+#if !(defined(HAVE_POSIX_FALLOCATE) && defined(__linux__))
+/*
+ * Fill a reserve file with zeroes up to target_bytes.
+ *
+ * This is the portable fallback for platforms without posix_fallocate(), such
+ * as Windows.  FileTruncate() alone can create a sparse file, which would not
+ * actually reserve filesystem space.  Writing zeroes forces the filesystem to
+ * allocate blocks while still using PostgreSQL's File API.
+ */
+static int
+write_zeroes_to_reserve_file(File file, int64 target_bytes)
+{
+	char	   *zerobuf;
+	int64		offset = 0;
+
+	if (target_bytes <= 0)
+		return 0;
+
+	zerobuf = (char *) palloc0(DISKQUOTA_RESERVE_WRITE_CHUNK_SIZE);
+
+	while (offset < target_bytes)
+	{
+		int			amount;
+		int			written;
+
+		if (target_bytes - offset > DISKQUOTA_RESERVE_WRITE_CHUNK_SIZE)
+			amount = DISKQUOTA_RESERVE_WRITE_CHUNK_SIZE;
+		else
+			amount = (int) (target_bytes - offset);
+
+		written = FileWrite(file,
+							zerobuf,
+							amount,
+							(off_t) offset,
+							WAIT_EVENT_DATA_FILE_WRITE);
+		if (written != amount)
+		{
+			if (written >= 0)
+				errno = ENOSPC;
+			pfree(zerobuf);
+			return -1;
+		}
+
+		offset += amount;
+	}
+
+	pfree(zerobuf);
+	return 0;
+}
+#endif
+
+/*
+ * Check whether expanding one reserve file would keep the configured amount
+ * of free disk space available on the reserve directory's filesystem.
+ */
+static bool
+min_quota_reserve_has_space(const char *dir, const char *path,
+							int64 target_bytes)
+{
+	struct statvfs vfsbuf;
+	struct stat st;
+	int64 current_bytes = 0;
+	int64 extra_bytes;
+	int64 free_bytes;
+	int64 block_size;
+	int64 min_free_bytes;
+
+	if (diskquota_min_quota_free_space <= 0 || target_bytes <= 0)
+		return true;
+
+	if (stat(path, &st) == 0)
+		current_bytes = st.st_size;
+	else if (errno != ENOENT)
+	{
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not stat reserve file \"%s\": %m", path)));
+		return false;
+	}
+
+	if (target_bytes <= current_bytes)
+		return true;
+
+	extra_bytes = target_bytes - current_bytes;
+
+	if (statvfs(dir, &vfsbuf) != 0)
+	{
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not stat filesystem for reserve dir \"%s\": %m", dir)));
+		return false;
+	}
+
+	block_size = vfsbuf.f_frsize > 0 ? vfsbuf.f_frsize : vfsbuf.f_bsize;
+	free_bytes = (int64) vfsbuf.f_bavail * block_size;
+	min_free_bytes = (int64) diskquota_min_quota_free_space * 1024 * 1024;
+
+	if (free_bytes - extra_bytes >= min_free_bytes)
+		return true;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_DISK_FULL),
+			 errmsg("not enough free disk space to set min quota"),
+			 errdetail("Available bytes: %lld, requested additional reserve bytes: %lld, required remaining free bytes: %lld.",
+					   (long long) free_bytes,
+					   (long long) extra_bytes,
+					   (long long) min_free_bytes)));
+	return false;
+}
+
+/*
+ * Resize one reserve file so the filesystem keeps the requested free space
+ * unavailable to other consumers.
+ */
 static void
-adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes)
+adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes,
+							  bool check_free_space)
 {
 	char	   *dir = get_min_quota_reserve_dir();
 	char		path[MAXPGPATH];
-	int			fd;
+	File		file;
 
-	if (mkdir(dir, S_IRWXU) != 0 && errno != EEXIST)
+	if (MakePGDirectory(dir) != 0 && errno != EEXIST)
 	{
 		elog(WARNING, "cannot create reserve dir \"%s\": %m", dir);
 		pfree(dir);
@@ -1045,8 +1497,15 @@ adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes)
 			 MyDatabaseId,
 			 targetoid);
 
-	fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
-	if (fd < 0)
+	if (check_free_space && !min_quota_reserve_has_space(dir, path, target_bytes))
+	{
+		pfree(dir);
+		return;
+	}
+
+	/* The reserve file name is stable per database and quota target. */
+	file = PathNameOpenFile(path, O_RDWR | O_CREAT | PG_BINARY);
+	if (file < 0)
 	{
 		elog(WARNING, "cannot open reserve file \"%s\": %m", path);
 		pfree(dir);
@@ -1055,25 +1514,47 @@ adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes)
 
 	if (target_bytes <= 0)
 	{
-		if (ftruncate(fd, 0) != 0)
+		if (FileTruncate(file, 0, WAIT_EVENT_DATA_FILE_TRUNCATE) != 0)
 			elog(WARNING, "cannot truncate reserve file \"%s\": %m", path);
 	}
 	else
 	{
-		int err = posix_fallocate(fd, 0, target_bytes);
+#if defined(HAVE_POSIX_FALLOCATE) && defined(__linux__)
+		int err = posix_fallocate(FileGetRawDesc(file), 0, target_bytes);
+
 		if (err != 0)
 		{
 			errno = err;
 			elog(WARNING, "cannot preallocate reserve file \"%s\": %m", path);
 		}
-		if (ftruncate(fd, target_bytes) != 0)
+#else
+		/*
+		 * Windows has no posix_fallocate() equivalent in PostgreSQL's file
+		 * layer, so write zeroes to make the reserve file consume real space.
+		 */
+		if (write_zeroes_to_reserve_file(file, target_bytes) != 0)
+			elog(WARNING, "cannot preallocate reserve file \"%s\": %m", path);
+#endif
+		if (FileTruncate(file, target_bytes, WAIT_EVENT_DATA_FILE_TRUNCATE) != 0)
 			elog(WARNING, "cannot resize reserve file \"%s\": %m", path);
 	}
 
-	CloseTransientFile(fd);
+	FileClose(file);
 	pfree(dir);
 }
 
+/*
+ * Public wrapper used by SQL-facing quota changes to resize reserve files.
+ */
+void
+resize_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes)
+{
+	adjust_min_quota_reserve_file(type, targetoid, target_bytes, true);
+}
+
+/*
+ * Recompute all minimum-quota reserve files after the worker refreshes usage.
+ */
 void
 reconcile_min_quota_reserve_files(void)
 {
@@ -1085,22 +1566,26 @@ reconcile_min_quota_reserve_files(void)
 	{
 		NamespaceSizeEntry *nsentry;
 		bool found;
-		int64 used_mb = 0;
-		int64 reserve_mb;
+		int64 used_bytes = 0;
+		int64 reserve_bytes;
 
 		if (quota_entry->minlimitsize <= 0)
+		{
+			adjust_min_quota_reserve_file(NAMESPACE_QUOTA, quota_entry->targetoid, 0, false);
 			continue;
+		}
 
 		nsentry = (NamespaceSizeEntry *) hash_search(namespace_size_map,
 												 &quota_entry->targetoid,
 												 HASH_FIND,
 												 &found);
 		if (found)
-			used_mb = nsentry->totalsize / (1024 * 1024);
-		reserve_mb = quota_entry->minlimitsize - used_mb;
-		if (reserve_mb < 0)
-			reserve_mb = 0;
-		adjust_min_quota_reserve_file(NAMESPACE_QUOTA, quota_entry->targetoid, reserve_mb * 1024 * 1024);
+			used_bytes = nsentry->totalsize;
+		/* Reserve only the gap between configured minimum and current usage. */
+		reserve_bytes = quota_entry->minlimitsize * 1024 * 1024 - used_bytes;
+		if (reserve_bytes < 0)
+			reserve_bytes = 0;
+		adjust_min_quota_reserve_file(NAMESPACE_QUOTA, quota_entry->targetoid, reserve_bytes, false);
 	}
 
 	hash_seq_init(&iter, role_quota_limit_map);
@@ -1108,25 +1593,32 @@ reconcile_min_quota_reserve_files(void)
 	{
 		RoleSizeEntry *rolentry;
 		bool found;
-		int64 used_mb = 0;
-		int64 reserve_mb;
+		int64 used_bytes = 0;
+		int64 reserve_bytes;
 
 		if (quota_entry->minlimitsize <= 0)
+		{
+			adjust_min_quota_reserve_file(ROLE_QUOTA, quota_entry->targetoid, 0, false);
 			continue;
+		}
 
 		rolentry = (RoleSizeEntry *) hash_search(role_size_map,
 											 &quota_entry->targetoid,
 											 HASH_FIND,
 											 &found);
 		if (found)
-			used_mb = rolentry->totalsize / (1024 * 1024);
-		reserve_mb = quota_entry->minlimitsize - used_mb;
-		if (reserve_mb < 0)
-			reserve_mb = 0;
-		adjust_min_quota_reserve_file(ROLE_QUOTA, quota_entry->targetoid, reserve_mb * 1024 * 1024);
+			used_bytes = rolentry->totalsize;
+		/* Reserve only the gap between configured minimum and current usage. */
+		reserve_bytes = quota_entry->minlimitsize * 1024 * 1024 - used_bytes;
+		if (reserve_bytes < 0)
+			reserve_bytes = 0;
+		adjust_min_quota_reserve_file(ROLE_QUOTA, quota_entry->targetoid, reserve_bytes, false);
 	}
 }
 
+/*
+ * Truncate every reserve file when a worker exits or reserve files are reset.
+ */
 static void
 truncate_all_min_quota_files(void)
 {
@@ -1143,16 +1635,17 @@ truncate_all_min_quota_files(void)
 	while ((de = ReadDir(d, dir)) != NULL)
 	{
 		char path[MAXPGPATH];
-		int fd;
+		File file;
 
 		if (de->d_name[0] == '.')
 			continue;
 		snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
-		fd = OpenTransientFile(path, O_RDWR | PG_BINARY);
-		if (fd >= 0)
+		/* Truncation releases the reserved filesystem blocks. */
+		file = PathNameOpenFile(path, O_RDWR | PG_BINARY);
+		if (file >= 0)
 		{
-			(void) ftruncate(fd, 0);
-			CloseTransientFile(fd);
+			(void) FileTruncate(file, 0, WAIT_EVENT_DATA_FILE_TRUNCATE);
+			FileClose(file);
 		}
 	}
 
@@ -1160,6 +1653,9 @@ truncate_all_min_quota_files(void)
 	pfree(dir);
 }
 
+/*
+ * Public cleanup entrypoint for the worker shutdown path.
+ */
 void
 clear_min_quota_reserve_files(void)
 {
