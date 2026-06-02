@@ -18,22 +18,32 @@ struct DiskQuotaLocks
 };
 typedef struct DiskQuotaLocks DiskQuotaLocks;
 
+/*
+ * Key for one quota target in the shared quota state map.
+ *
+ * A target is unique only within a database and quota type, because namespace
+ * OIDs and role OIDs can overlap.
+ */
 typedef struct DiskQuotaStateKey
 {
-	Oid			targetoid;
-	Oid			databaseoid;
+	Oid			targetoid;		/* namespace OID or role OID */
+	Oid			databaseoid;	/* database that owns this quota state */
 	/* Distinguishes namespace quota entries from role quota entries. */
 	uint32		targettype;
 } DiskQuotaStateKey;
 
+/*
+ * Shared quota state used by backends to make enforcement decisions before the
+ * worker has refreshed the older blacklist view.
+ */
 typedef struct DiskQuotaStateEntry
 {
-	DiskQuotaStateKey key;
-	int64		limit_bytes;
-	int64		used_bytes;
+	DiskQuotaStateKey key;		/* quota target identity */
+	int64		limit_bytes;	/* configured hard quota in bytes */
+	int64		used_bytes;		/* latest known usage for this target */
 	/* Bytes reserved by active writers but not necessarily visible to worker. */
 	int64		reserved_bytes;
-	char		targetname[NAMEDATALEN];
+	char		targetname[NAMEDATALEN];	/* cached name for error messages */
 } DiskQuotaStateEntry;
 
 /*

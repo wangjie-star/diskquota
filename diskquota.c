@@ -110,13 +110,13 @@ static void remove_shared_quota_state(Oid targetoid, QuotaType type);
 static int start_worker_by_dboid(Oid dbid);
 static void create_monitor_db_table();
 static inline void exec_simple_utility(const char *sql);
-static void exec_simple_spi(const char *sql, int expected_code);
+static uint64 exec_simple_spi(const char *sql, int expected_code);
 static bool add_db_to_config(Oid dbid);
 static void del_db_from_config(Oid dbid);
 static void process_message_box(void);
 static void process_message_box_internal(MessageResult *code);
 static void dq_object_access_hook(ObjectAccessType access, Oid classId,
-				Oid objectId, int subId, void *arg);
+					Oid objectId, int subId, void *arg);
 static void dq_process_utility(PlannedStmt *pstmt, const char *queryString,
 							   bool readOnlyTree, ProcessUtilityContext context,
 							   ParamListInfo params, QueryEnvironment *queryEnv,
@@ -368,10 +368,11 @@ exec_simple_utility(const char *sql)
 /*
  * Execute a simple SPI command and verify its expected command status.
  */
-static void
+static uint64
 exec_simple_spi(const char *sql, int expected_code)
 {
 	int ret;
+	uint64 processed;
 
 	ret = SPI_connect();
 	if (ret != SPI_OK_CONNECT)
@@ -380,8 +381,10 @@ exec_simple_spi(const char *sql, int expected_code)
 	ret = SPI_execute(sql, false, 0);
 	if (ret != expected_code)
 		elog(ERROR, "sql:'%s', code %d", sql, ret);
+	processed = SPI_processed;
 	SPI_finish();
 	PopActiveSnapshot();
+	return processed;
 }
 
 /*
@@ -469,9 +472,12 @@ add_db_to_config(Oid dbid)
 	StringInfoData str;
 
 	initStringInfo(&str);
-	appendStringInfo(&str, "insert into diskquota_namespace.database_list values(%d);", dbid);
-	exec_simple_spi(str.data, SPI_OK_INSERT);
-	return true;
+	/* A failed CREATE EXTENSION can leave this row behind; tolerate retry. */
+	appendStringInfo(&str,
+					 "insert into diskquota_namespace.database_list values(%d) "
+					 "on conflict do nothing;",
+					 dbid);
+	return exec_simple_spi(str.data, SPI_OK_INSERT) > 0;
 }
 
 /*
@@ -513,14 +519,11 @@ try_kill_db_worker(Oid dbid)
  * if we know the exact error which caused failure,
  * we set it, and error out
  */
-static void
+static bool
 on_add_db(Oid dbid, MessageResult *code)
 {
-	if (num_db >= 10)
-	{
-		*code = ERR_EXCEED;
-		elog(ERROR, "[diskquota] too database to monitor");
-	}
+	bool newly_added = false;
+
 	if (!is_valid_dbid(dbid))
 	{
 		*code = ERR_INVALID_DBID;
@@ -533,7 +536,7 @@ on_add_db(Oid dbid, MessageResult *code)
 	 */
 	PG_TRY();
 	{
-		add_db_to_config(dbid);
+		newly_added = add_db_to_config(dbid);
 	}
 	PG_CATCH();
 	{
@@ -543,11 +546,22 @@ on_add_db(Oid dbid, MessageResult *code)
 	}
 	PG_END_TRY();
 
+	if (newly_added && num_db >= 10)
+	{
+		*code = ERR_EXCEED;
+		elog(ERROR, "[diskquota] too database to monitor");
+	}
+
+	/* Recreating after a failed CREATE may find a stale worker for this dbid. */
+	try_kill_db_worker(dbid);
+
 	if (start_worker_by_dboid(dbid) < 1)
 	{
 		*code = ERR_START_WORKER;
 		elog(ERROR, "[diskquota] failed to start worker - dbid=%d", dbid);
 	}
+
+	return newly_added;
 }
 
 /*
@@ -1437,8 +1451,8 @@ process_message_box_internal(MessageResult *code)
 	switch (message_box->cmd)
 	{
 		case CMD_CREATE_EXTENSION:
-			on_add_db(message_box->data[0], code);
-			num_db++;
+			if (on_add_db(message_box->data[0], code))
+				num_db++;
 			break;
 		case CMD_DROP_EXTENSION:
 			on_del_db(message_box->data[0]);
@@ -1498,6 +1512,7 @@ dq_object_access_hook(ObjectAccessType access, Oid classId,
 {
 	Oid oid;
 	int rc;
+
 	if (access != OAT_DROP || classId != ExtensionRelationId)
 		goto out;
 	oid = get_extension_oid("diskquota", true);

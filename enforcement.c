@@ -52,14 +52,21 @@ static void diskquota_subxact_callback(SubXactEvent event,
 static ExecutorCheckPerms_hook_type prev_ExecutorCheckPerms_hook;
 static ReadBufferExtended_hook_type prev_ReadBufferExtended_hook;
 
+/*
+ * Backend-local reservation made while extending a relation.
+ *
+ * The shared quota state counts these bytes as reserved immediately, then the
+ * transaction and subtransaction callbacks either materialize or release the
+ * reservation when the write outcome is known.
+ */
 typedef struct LocalReservationEntry
 {
-	DiskQuotaStateKey key;
-	int64		bytes;
-	int64		persistent_abort_bytes;
-	int64		used_base;
-	SubTransactionId subid;
-	struct LocalReservationEntry *next;
+	DiskQuotaStateKey key;		/* quota target being reserved against */
+	int64		bytes;			/* bytes reserved by this backend */
+	int64		persistent_abort_bytes;	/* bytes still charged after abort */
+	int64		used_base;		/* shared used_bytes observed at reserve time */
+	SubTransactionId subid;		/* subtransaction that owns this reservation */
+	struct LocalReservationEntry *next;	/* backend-local linked list */
 } LocalReservationEntry;
 
 static LocalReservationEntry *local_reservations = NULL;
