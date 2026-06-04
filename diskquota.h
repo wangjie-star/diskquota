@@ -105,6 +105,10 @@ extern void refresh_disk_quota_model(bool force);
 extern void reconcile_min_quota_reserve_files(void);
 extern void resize_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes);
 extern void clear_min_quota_reserve_files(void);
+/* Borrow real filesystem space from a min-quota reserve file for this target. */
+extern int64 release_min_quota_reserve_space(QuotaType type, Oid targetoid, int64 bytes);
+/* Rebuild min-quota reserve space that was only temporarily borrowed. */
+extern void restore_min_quota_reserve_space(QuotaType type, Oid targetoid, int64 bytes);
 extern bool quota_check_common(Oid reloid);
 extern bool quota_check_common_relation(Oid nsOid, const char *nsName,
 										Oid ownerOid, const char *ownerName);

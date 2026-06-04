@@ -158,6 +158,11 @@ static int write_zeroes_to_reserve_file(File file, int64 target_bytes);
 #endif
 static bool min_quota_reserve_has_space(const char *dir, const char *path,
 										int64 target_bytes);
+static bool get_reserve_file_allocated_bytes(const char *path, int64 *allocated_bytes);
+static void cap_min_quota_reserve_to_available_space(const char *dir,
+													 QuotaType type,
+													 Oid targetoid,
+													 int64 *reserve_bytes);
 static void adjust_min_quota_reserve_file(QuotaType type, Oid targetoid,
 										  int64 target_bytes,
 										  bool check_free_space);
@@ -1416,13 +1421,16 @@ write_zeroes_to_reserve_file(File file, int64 target_bytes)
 /*
  * Check whether expanding one reserve file would keep the configured amount
  * of free disk space available on the reserve directory's filesystem.
+ *
+ * The existing reserve is measured by allocated filesystem blocks, not logical
+ * file length.  A failed preallocation can leave a sparse file, and sparse
+ * bytes cannot be borrowed later to protect a min-quota target.
  */
 static bool
 min_quota_reserve_has_space(const char *dir, const char *path,
 							int64 target_bytes)
 {
 	struct statvfs vfsbuf;
-	struct stat st;
 	int64 current_bytes = 0;
 	int64 extra_bytes;
 	int64 free_bytes;
@@ -1432,8 +1440,8 @@ min_quota_reserve_has_space(const char *dir, const char *path,
 	if (diskquota_min_quota_free_space <= 0 || target_bytes <= 0)
 		return true;
 
-	if (stat(path, &st) == 0)
-		current_bytes = st.st_size;
+	if (get_reserve_file_allocated_bytes(path, &current_bytes))
+		;
 	else if (errno != ENOENT)
 	{
 		ereport(ERROR,
@@ -1445,6 +1453,7 @@ min_quota_reserve_has_space(const char *dir, const char *path,
 	if (target_bytes <= current_bytes)
 		return true;
 
+	/* Only newly allocated reserve blocks need to be compared with df space. */
 	extra_bytes = target_bytes - current_bytes;
 
 	if (statvfs(dir, &vfsbuf) != 0)
@@ -1473,8 +1482,83 @@ min_quota_reserve_has_space(const char *dir, const char *path,
 }
 
 /*
+ * Return the real filesystem blocks consumed by one reserve file.
+ *
+ * st_size can be larger than the space that is actually restorable if earlier
+ * fallocate attempts failed and left a sparse tail behind.
+ */
+static bool
+get_reserve_file_allocated_bytes(const char *path, int64 *allocated_bytes)
+{
+	struct stat st;
+
+	if (stat(path, &st) != 0)
+		return false;
+
+#if defined(HAVE_POSIX_FALLOCATE) && defined(__linux__)
+	/*
+	 * POSIX reports st_blocks in 512-byte units.  On Linux this can differ
+	 * from st_size when a failed fallocate left a sparse tail.
+	 */
+	*allocated_bytes = (int64) st.st_blocks * 512;
+#else
+	/*
+	 * Windows and other fallback paths build reserve files by writing zeroes,
+	 * so the logical size is the best portable measure of reserved space.
+	 */
+	*allocated_bytes = (int64) st.st_size;
+#endif
+	return true;
+}
+
+/*
+ * Cap a recomputed reserve target to currently available filesystem space.
+ *
+ * reconcile_min_quota_reserve_files() may run after a protected write aborts
+ * and releases less space than the configured minimum gap.  In that case,
+ * reserve whatever space is available instead of asking the resize primitive
+ * to allocate more than the filesystem can currently provide.
+ */
+static void
+cap_min_quota_reserve_to_available_space(const char *dir, QuotaType type,
+										 Oid targetoid, int64 *reserve_bytes)
+{
+	char		path[MAXPGPATH];
+	struct statvfs vfsbuf;
+	int64		current_bytes = 0;
+	int64		free_bytes;
+	int64		block_size;
+	int64		max_reserve_bytes;
+
+	if (statvfs(dir, &vfsbuf) != 0)
+		return;
+
+	snprintf(path, sizeof(path), "%s/%s_%u_%u.reserve",
+			 dir,
+			 type == NAMESPACE_QUOTA ? "nsp" : "rol",
+			 MyDatabaseId,
+			 targetoid);
+
+	if (!get_reserve_file_allocated_bytes(path, &current_bytes))
+		current_bytes = 0;
+
+	if (*reserve_bytes <= current_bytes)
+		return;
+
+	block_size = vfsbuf.f_frsize > 0 ? vfsbuf.f_frsize : vfsbuf.f_bsize;
+	free_bytes = (int64) vfsbuf.f_bavail * block_size;
+	max_reserve_bytes = current_bytes + free_bytes;
+	if (*reserve_bytes > max_reserve_bytes)
+		*reserve_bytes = max_reserve_bytes;
+}
+
+/*
  * Resize one reserve file so the filesystem keeps the requested free space
  * unavailable to other consumers.
+ *
+ * SQL-facing min-quota changes pass check_free_space=true to avoid consuming
+ * the DBA-configured safety margin.  Runtime restore paths pass false because
+ * they are rebuilding space previously borrowed by the protected target.
  */
 static void
 adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes,
@@ -1483,6 +1567,7 @@ adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes,
 	char	   *dir = get_min_quota_reserve_dir();
 	char		path[MAXPGPATH];
 	File		file;
+	off_t		current_size;
 
 	if (MakePGDirectory(dir) != 0 && errno != EEXIST)
 	{
@@ -1512,20 +1597,39 @@ adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes,
 		return;
 	}
 
-	if (target_bytes <= 0)
+	current_size = FileSize(file);
+	if (current_size < 0)
 	{
-		if (FileTruncate(file, 0, WAIT_EVENT_DATA_FILE_TRUNCATE) != 0)
+		elog(WARNING, "cannot stat reserve file \"%s\": %m", path);
+		FileClose(file);
+		pfree(dir);
+		return;
+	}
+
+	if (target_bytes <= current_size)
+	{
+		/* Shrinking always returns any backed blocks beyond target_bytes. */
+		if (FileTruncate(file, target_bytes, WAIT_EVENT_DATA_FILE_TRUNCATE) != 0)
 			elog(WARNING, "cannot truncate reserve file \"%s\": %m", path);
 	}
 	else
 	{
+		bool		allocated = true;
+
 #if defined(HAVE_POSIX_FALLOCATE) && defined(__linux__)
+		/*
+		 * Do not extend the logical file size unless allocation succeeds.  If
+		 * fallocate fails on a full filesystem, a sparse tail would make later
+		 * FileSize()-based reserve release appear larger than the real space
+		 * available to borrow.
+		 */
 		int err = posix_fallocate(FileGetRawDesc(file), 0, target_bytes);
 
 		if (err != 0)
 		{
 			errno = err;
 			elog(WARNING, "cannot preallocate reserve file \"%s\": %m", path);
+			allocated = false;
 		}
 #else
 		/*
@@ -1533,9 +1637,13 @@ adjust_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes,
 		 * layer, so write zeroes to make the reserve file consume real space.
 		 */
 		if (write_zeroes_to_reserve_file(file, target_bytes) != 0)
+		{
 			elog(WARNING, "cannot preallocate reserve file \"%s\": %m", path);
+			allocated = false;
+		}
 #endif
-		if (FileTruncate(file, target_bytes, WAIT_EVENT_DATA_FILE_TRUNCATE) != 0)
+		if (allocated &&
+			FileTruncate(file, target_bytes, WAIT_EVENT_DATA_FILE_TRUNCATE) != 0)
 			elog(WARNING, "cannot resize reserve file \"%s\": %m", path);
 	}
 
@@ -1553,6 +1661,121 @@ resize_min_quota_reserve_file(QuotaType type, Oid targetoid, int64 target_bytes)
 }
 
 /*
+ * Release already-reserved filesystem space for one quota target.
+ *
+ * This shrinks the target's reserve file by up to bytes, but never below zero.
+ * The caller is expected to invoke it only when a real file-growth write is
+ * about to consume space on behalf of that target.
+ */
+int64
+release_min_quota_reserve_space(QuotaType type, Oid targetoid, int64 bytes)
+{
+	char	   *dir;
+	char		path[MAXPGPATH];
+	File		file;
+	off_t		current_size;
+	int64		allocated_bytes;
+	int64		allocated_after;
+	int64		restorable_bytes;
+	off_t		target_size;
+	int64		released_bytes = 0;
+
+	if (!OidIsValid(targetoid) || bytes <= 0)
+		return 0;
+
+	dir = get_min_quota_reserve_dir();
+	snprintf(path, sizeof(path), "%s/%s_%u_%u.reserve", dir,
+			 type == NAMESPACE_QUOTA ? "nsp" : "rol",
+			 MyDatabaseId,
+			 targetoid);
+
+	file = PathNameOpenFile(path, O_RDWR | PG_BINARY);
+	if (file < 0)
+	{
+		pfree(dir);
+		return 0;
+	}
+
+	current_size = FileSize(file);
+	if (current_size < 0)
+	{
+		elog(WARNING, "cannot stat reserve file \"%s\": %m", path);
+		FileClose(file);
+		pfree(dir);
+		return 0;
+	}
+
+	if (!get_reserve_file_allocated_bytes(path, &allocated_bytes))
+	{
+		elog(WARNING, "cannot stat reserve file \"%s\": %m", path);
+		FileClose(file);
+		pfree(dir);
+		return 0;
+	}
+
+	/* Never promise more borrowable space than the file really allocated. */
+	restorable_bytes = Min((int64) current_size, allocated_bytes);
+	target_size = Max(restorable_bytes - bytes, 0);
+	/*
+	 * Shrink only through bytes that are backed by real blocks.  Truncating a
+	 * sparse tail would change st_size without returning usable filesystem
+	 * space, which would incorrectly let other targets write.
+	 */
+	if (target_size != current_size &&
+		FileTruncate(file, target_size, WAIT_EVENT_DATA_FILE_TRUNCATE) != 0)
+		elog(WARNING, "cannot shrink reserve file \"%s\": %m", path);
+	else if (get_reserve_file_allocated_bytes(path, &allocated_after))
+		/* Caller records this value for temp-file restore. */
+		released_bytes = Max(allocated_bytes - allocated_after, 0);
+
+	FileClose(file);
+	pfree(dir);
+	return released_bytes;
+}
+
+/*
+ * Restore reserve space that was temporarily borrowed for files that do not
+ * remain part of the quota target's persistent usage, such as query temp files.
+ */
+void
+restore_min_quota_reserve_space(QuotaType type, Oid targetoid, int64 bytes)
+{
+	char	   *dir;
+	char		path[MAXPGPATH];
+	File		file;
+	off_t		current_size;
+
+	if (!OidIsValid(targetoid) || bytes <= 0)
+		return;
+
+	dir = get_min_quota_reserve_dir();
+	snprintf(path, sizeof(path), "%s/%s_%u_%u.reserve", dir,
+			 type == NAMESPACE_QUOTA ? "nsp" : "rol",
+			 MyDatabaseId,
+			 targetoid);
+
+	file = PathNameOpenFile(path, O_RDWR | PG_BINARY);
+	if (file < 0)
+	{
+		pfree(dir);
+		return;
+	}
+
+	current_size = FileSize(file);
+	FileClose(file);
+	if (current_size < 0)
+	{
+		elog(WARNING, "cannot stat reserve file \"%s\": %m", path);
+		pfree(dir);
+		return;
+	}
+
+	pfree(dir);
+	/* Restore by expanding from the current logical size. */
+	adjust_min_quota_reserve_file(type, targetoid, current_size + bytes, false);
+}
+
+/*
  * Recompute all minimum-quota reserve files after the worker refreshes usage.
  */
 void
@@ -1560,6 +1783,7 @@ reconcile_min_quota_reserve_files(void)
 {
 	HASH_SEQ_STATUS iter;
 	QuotaLimitEntry *quota_entry;
+	char	   *dir = get_min_quota_reserve_dir();
 
 	hash_seq_init(&iter, namespace_quota_limit_map);
 	while ((quota_entry = hash_seq_search(&iter)) != NULL)
@@ -1585,6 +1809,9 @@ reconcile_min_quota_reserve_files(void)
 		reserve_bytes = quota_entry->minlimitsize * 1024 * 1024 - used_bytes;
 		if (reserve_bytes < 0)
 			reserve_bytes = 0;
+		cap_min_quota_reserve_to_available_space(dir, NAMESPACE_QUOTA,
+												 quota_entry->targetoid,
+												 &reserve_bytes);
 		adjust_min_quota_reserve_file(NAMESPACE_QUOTA, quota_entry->targetoid, reserve_bytes, false);
 	}
 
@@ -1612,8 +1839,13 @@ reconcile_min_quota_reserve_files(void)
 		reserve_bytes = quota_entry->minlimitsize * 1024 * 1024 - used_bytes;
 		if (reserve_bytes < 0)
 			reserve_bytes = 0;
+		cap_min_quota_reserve_to_available_space(dir, ROLE_QUOTA,
+												 quota_entry->targetoid,
+												 &reserve_bytes);
 		adjust_min_quota_reserve_file(ROLE_QUOTA, quota_entry->targetoid, reserve_bytes, false);
 	}
+
+	pfree(dir);
 }
 
 /*
