@@ -220,3 +220,31 @@ As shared memory is pre-allocated, user needs to restart DB if they updated this
 If black list shared memory is full, it's possible to load data into some schemas or roles which quota limit are reached.
 If active table shared memory is full, disk quota worker may failed to detect the corresponding disk usage change in time.
 
+
+## 快速搭建 `wangjie-star/postgres` 编译测试环境
+
+仓库内提供了一键脚本：
+
+```bash
+bash scripts/setup_wangjie_postgres_env.sh
+```
+
+该脚本会完成：
+
+1. 安装 Postgres 编译依赖（Ubuntu/Debian）。
+2. 拉取并编译安装 `wangjie-star/postgres` 到 `/usr/local/pgsql-wangjie`。
+3. 使用该 Postgres 的 `pg_config` 编译并安装 diskquota。
+4. 默认执行 `make installcheck` 进行回归测试。
+
+常用参数：
+
+```bash
+# 查看帮助
+bash scripts/setup_wangjie_postgres_env.sh --help
+
+# 跳过系统依赖安装
+bash scripts/setup_wangjie_postgres_env.sh --skip-apt
+
+# 仅构建安装，不跑测试
+bash scripts/setup_wangjie_postgres_env.sh --skip-test
+```
